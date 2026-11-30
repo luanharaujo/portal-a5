@@ -93,6 +93,8 @@ for q in \
   "SELECT * FROM login_codes WHERE secret_hash = 'x'" \
   "UPDATE login_codes SET expires_at = 'x' WHERE typed_phone = 'p' AND state = 'waiting' AND expires_at > 'y'" \
   "DELETE FROM login_codes WHERE expires_at < 'x'" \
+  "SELECT COUNT(*) AS n, MAX(confirmed_at) AS newest FROM login_codes WHERE expires_at > 'x' AND state = 'confirmed' AND confirmed_at < 'y'" \
+  "UPDATE login_codes SET hold_until = 'x', expires_at = MAX(expires_at, 'y') WHERE id = 1 AND state = 'waiting'" \
   "SELECT s.id FROM sessions s JOIN people p ON p.id = s.person_id WHERE s.token_hash = 'x' AND s.expires_at > 'y'" \
   "SELECT id FROM sessions WHERE person_id = 1 ORDER BY last_used_at DESC" \
   "SELECT g.* FROM person_groups pg JOIN groups g ON g.id = pg.group_id WHERE pg.person_id = 1" \

@@ -124,13 +124,23 @@ const initial = (name) => (String(name || '?').trim()[0] || '?').toUpperCase()
 
 class ApiError extends Error { constructor(status, data) { super(T.errors[data.error] || data.error || T.genericError); this.status = status; this.data = data } }
 
-async function rawApi(method, path, body) {
+// `signal` cancels the call; `timeout` (ms) gives up on an answer that does not come
+async function rawApi(method, path, body, { signal, timeout } = {}) {
   const opts = { method, headers: { 'X-Portal': '1' }, credentials: 'same-origin' }
   if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body) }
-  const r = await fetch(path, opts)
-  const data = await r.json().catch(() => ({}))
-  if (!r.ok) throw new ApiError(r.status, data)
-  return data
+  let timer = null
+  if (timeout) {
+    const c = new AbortController()
+    timer = setTimeout(() => c.abort(), timeout)
+    if (signal) signal.addEventListener('abort', () => c.abort())
+    opts.signal = c.signal
+  } else if (signal) opts.signal = signal
+  try {
+    const r = await fetch(path, opts)
+    const data = await r.json().catch(() => ({}))
+    if (!r.ok) throw new ApiError(r.status, data)
+    return data
+  } finally { clearTimeout(timer) }
 }
 
 // Writes that need a Face ID from the last 5 minutes (src/index.ts: requireStrongAdmin, removePasskey,
@@ -374,7 +384,10 @@ function nextPath() {
 }
 
 function loginView() {
-  clearTimeout(pollTimer)
+  endWait()
+  // a sign-in already on its way on this device (reload, a tab iOS put to sleep, another tab)
+  const going = signInNow.get()
+  if (going) return waitForMessage(going)
   const input = el('input', { type: 'tel', inputmode: 'tel', autocomplete: 'tel', placeholder: T.phonePlaceholder, required: true, id: 'phone' })
   cover([
     el('form', { onsubmit: (ev) => { ev.preventDefault(); guarded(() => askCode(input.value)) } },
@@ -389,49 +402,209 @@ function loginView() {
 }
 
 // the message as WhatsApp will show it, with the code in bold
-function bubble(message, code) {
+function bubble(message, code, at) {
   const i = code ? message.lastIndexOf(code) : -1
   const text = i < 0 ? [message] : [message.slice(0, i), el('span', { class: 'code' }, code), message.slice(i + code.length)]
-  return el('div', { class: 'bubble-wrap' }, el('div', { class: 'bubble' }, text, el('small', {}, hhmm(new Date()))))
+  return el('div', { class: 'bubble-wrap' }, el('div', { class: 'bubble' }, text, el('small', {}, hhmm(at ? new Date(at) : new Date()))))
 }
 
-let pollTimer
+// ------------------------------------------------------------------ waiting for something outside the page
+// Sign-in (the WhatsApp message) and screen pairing (the owner's Face ID) ask the server every few
+// seconds until something happens elsewhere. iOS freezes a page that is off screen (another app,
+// another tab), can leave the request it was making without an answer for good, and may reload the
+// tab later. So: every request has a deadline, a failed one only delays the next, the page asks
+// again as soon as it is back on screen, and only an answer from the server ends the wait.
+// onAnswer / onTrouble return the milliseconds to the next request, or null when the wait is over.
+const ASK_DEADLINE_MS = 10e3
+let endWait = () => {}
+function keepAsking(ask, { first, onAnswer, onTrouble, onStop }) {
+  endWait()
+  let over = false
+  let timer = null
+  let ctrl = null
+  let turn = 0 // answers to an older turn are ignored
+  let fails = 0
+  let askedAt = 0 // a request on its way since
+  let dueAt = 0 // the next request is due at
+  const next = (ms) => { clearTimeout(timer); dueAt = Date.now() + ms; timer = setTimeout(go, ms) }
+  const drop = () => { turn += 1; if (ctrl) ctrl.abort(); ctrl = null; askedAt = 0 }
+  async function go() {
+    clearTimeout(timer)
+    dueAt = 0
+    if (over || document.hidden) return // coming back on screen asks again
+    drop()
+    const mine = turn
+    const c = (ctrl = new AbortController())
+    askedAt = Date.now()
+    let wait
+    try {
+      const answer = await rawApi(...ask(), { signal: c.signal, timeout: ASK_DEADLINE_MS })
+      if (over || mine !== turn) return
+      fails = 0
+      wait = onAnswer(answer)
+    } catch (e) {
+      if (over || mine !== turn) return
+      fails += 1
+      wait = onTrouble(e, fails)
+    }
+    askedAt = 0
+    ctrl = null
+    if (over) return
+    if (wait == null) stop()
+    else next(wait)
+  }
+  // back on screen: a fresh request right away (a short pause first: iOS may refuse a request
+  // made the very moment the page wakes up)
+  const back = () => {
+    if (over || document.hidden || (askedAt && Date.now() - askedAt < 1500)) return
+    drop()
+    next(400)
+  }
+  const onVisible = () => { if (!document.hidden) back() }
+  const EVENTS = ['pageshow', 'focus', 'online']
+  // a request past its deadline that never settled, or a timer that never fired
+  const watch = setInterval(() => {
+    if (over || document.hidden) return
+    const t = Date.now()
+    if (askedAt ? t - askedAt > ASK_DEADLINE_MS + 3e3 : !dueAt || t - dueAt > 3e3) { drop(); next(0) }
+  }, 2e3)
+  function stop() {
+    if (over) return
+    over = true
+    clearTimeout(timer)
+    clearInterval(watch)
+    drop()
+    document.removeEventListener('visibilitychange', onVisible)
+    for (const e of EVENTS) window.removeEventListener(e, back)
+    if (onStop) onStop()
+  }
+  document.addEventListener('visibilitychange', onVisible)
+  for (const e of EVENTS) window.addEventListener(e, back)
+  endWait = stop
+  next(first)
+}
+
+// ------------------------------------------------------------------ sign-in by WhatsApp
+// The sign-in on its way is kept on this device until it ends (signed in, refused, expired, or
+// "back"), so a reload, a tab iOS put to sleep or another tab of the portal carries on with it:
+// the code on the screen and the secret that picks up the session, once.
+const SIGN_IN_KEY = 'a5.signIn'
+const PICKUP_MS = 10 * 60e3 // src/index.ts LOGIN_PICKUP_MS
+const signInNow = {
+  get() {
+    let p = null
+    try { p = JSON.parse(localStorage.getItem(SIGN_IN_KEY) || 'null') } catch { /* private mode or junk */ }
+    // only what this page itself wrote: a code, a wa.me link (it becomes an href) and a valid time
+    if (p && typeof p.secret === 'string' && typeof p.message === 'string' && /^A5-[A-Z0-9]{4}$/.test(p.code) &&
+      /^https:\/\/wa\.me\/\d+\?text=/.test(p.wa_link) && Date.parse(p.expires_at) + PICKUP_MS > Date.now()) return p
+    if (p) signInNow.clear()
+    return null
+  },
+  set(p) { try { localStorage.setItem(SIGN_IN_KEY, JSON.stringify(p)) } catch { /* private mode: this page only */ } },
+  clear() { try { localStorage.removeItem(SIGN_IN_KEY) } catch { /* nothing kept */ } },
+  // only this code: a newer one asked in another tab stays
+  done(secret) { try { if ((JSON.parse(localStorage.getItem(SIGN_IN_KEY) || 'null') || {}).secret === secret) localStorage.removeItem(SIGN_IN_KEY) } catch { /* nothing kept */ } },
+}
+let waitingFor = null // secret of the sign-in this page shows
+// another tab of the portal signed in, gave up or asked for a new code: this one follows
+window.addEventListener('storage', (e) => {
+  if (e.key !== SIGN_IN_KEY || !waitingFor) return
+  const p = signInNow.get()
+  if (!p) return void start()
+  if (p.secret !== waitingFor) waitForMessage(p)
+})
+
 async function askCode(phone) {
   const r = await rawApi('POST', '/api/login/start', { phone, mode: MODE })
-  const backToStart = () => { clearTimeout(pollTimer); loginView() }
-  let st = status(T.status.waiting, true)
-  cover([
-    steps(2),
-    el('h1', {}, T.sendTitle),
-    el('p', { class: 'sub' }, T.sendHint),
-    bubble(r.message, r.code),
-    el('p', { class: 'bubble-note' }, T.bubbleNote),
-    el('a', { class: 'btn btn-wa btn-block', href: r.wa_link, target: '_blank', rel: 'noopener' }, icon('chat'), el('span', {}, T.openWhatsApp)),
-    st,
-    backLink(T.back, backToStart),
-  ])
-  let pendingShown = false
-  let pendingWhy = ''
-  const pendingView = () => {
-    pendingShown = true
-    st = status(T.status.waitingApproval, true)
+  const p = { secret: r.secret, code: r.code, message: r.message, wa_link: r.wa_link, expires_at: r.expires_at, at: Date.now() }
+  signInNow.set(p)
+  waitForMessage(p)
+}
+
+const LOGIN_EVERY_MS = 2000
+// The WhatsApp button. On a phone it stays in this tab: Safari opens WhatsApp from here (or asks
+// first) and the way back lands on this page, still waiting. A new tab left this page frozen behind
+// it, and the new tab's back button was off. On a computer WhatsApp Web opens in a tab of its own.
+const WA_LINK = window.matchMedia('(pointer: coarse)').matches ? {} : { target: '_blank', rel: 'noopener' }
+function waitForMessage(p) {
+  const backToStart = () => { endWait(); signInNow.clear(); loginView() }
+  let st = null
+  let said = ''
+  const say = (key, text, live) => {
+    if (key === said) return // the pulse keeps going
+    said = key
+    const n = status(text, live)
+    st.replaceWith(n)
+    st = n
+  }
+  // the code was answered for good: whatever happens, this device stops carrying it
+  const end = (key, text) => { signInNow.done(p.secret); say(key, text) }
+  const sendView = () => {
+    st = status(T.status.waiting, true)
+    said = 'waiting'
     cover([
-      steps(3),
-      el('h1', {}, T.pendingTitle),
-      el('div', { class: 'notice' }, icon('hourglass'), el('div', {}, el('b', {}, T.pendingHead), T.status.pendingWhy[pendingWhy] || T.status.pending)),
+      steps(2),
+      el('h1', {}, T.sendTitle),
+      el('p', { class: 'sub' }, T.sendHint),
+      bubble(p.message, p.code, p.at),
+      el('p', { class: 'bubble-note' }, T.bubbleNote),
+      el('a', { class: 'btn btn-wa btn-block', href: p.wa_link, ...WA_LINK }, icon('chat'), el('span', {}, T.openWhatsApp)),
       st,
       backLink(T.back, backToStart),
     ])
   }
-  const poll = async () => {
-    let s
-    try { s = await rawApi('POST', '/api/login/status', { secret: r.secret, mode: MODE }) } catch (e) { const n = status(e.message); st.replaceWith(n); st = n; return }
-    if (s.status === 'ok') return guarded(afterSignIn)
-    if (s.status === 'pending' && !pendingShown) { pendingWhy = s.why || ''; pendingView() }
-    else if (s.status !== 'waiting' && s.status !== 'pending') { const n = status(T.status[s.status] || s.status); st.replaceWith(n); st = n }
-    if (s.status === 'waiting' || s.status === 'pending') pollTimer = setTimeout(poll, 2000)
+  let pendingShown = false
+  const pendingView = (why) => {
+    pendingShown = true
+    st = status(T.status.waitingApproval, true)
+    said = 'approval'
+    cover([
+      steps(3),
+      el('h1', {}, T.pendingTitle),
+      el('div', { class: 'notice' }, icon('hourglass'), el('div', {}, el('b', {}, T.pendingHead), T.status.pendingWhy[why] || T.status.pending)),
+      st,
+      backLink(T.back, backToStart),
+    ])
   }
-  pollTimer = setTimeout(poll, 2000)
+  sendView()
+  waitingFor = p.secret
+  keepAsking(() => ['POST', '/api/login/status', { secret: p.secret, mode: MODE }], {
+    first: LOGIN_EVERY_MS,
+    onStop: () => { if (waitingFor === p.secret) waitingFor = null },
+    onAnswer: (s) => {
+      if (s.status === 'ok') { signInNow.done(p.secret); guarded(afterSignIn); return null }
+      if (s.status === 'waiting') {
+        // the robot saw the message but an owner signs in once every 10 minutes: when to send it again
+        const hold = Date.parse(s.hold_until || '')
+        if (hold > Date.now()) say('hold' + hold, T.status.hold(hhmm(new Date(hold))), true)
+        else if (hold) say('holdOver', T.status.holdOver, true)
+        else say('waiting', T.status.waiting, true)
+        return LOGIN_EVERY_MS
+      }
+      if (s.status === 'pending') {
+        if (!pendingShown) pendingView(s.why || '')
+        else say('approval', T.status.waitingApproval, true)
+        return LOGIN_EVERY_MS
+      }
+      if (s.status === 'used') {
+        // picked up by another tab of the portal on this device, or really gone
+        rawApi('GET', '/api/me', undefined, { timeout: ASK_DEADLINE_MS }).then(() => start(), () => end('used', T.status.used))
+        return null
+      }
+      end(s.status, T.status[s.status] || s.status) // expired, refused
+      return null
+    },
+    onTrouble: (e, n) => {
+      if (e instanceof ApiError && (e.status === 404 || e.status === 400)) { end('lost', T.status.lost); return null }
+      if (e instanceof ApiError && e.status === 429) {
+        say('busy', T.status.busy, true)
+        return Math.max(5, Math.min(Number(e.data.retry_after) || 60, 300)) * 1e3
+      }
+      // no answer (offline, iOS waking up, a slow network): keep asking, a little slower
+      if (n >= 2) say('retrying', T.status.retrying, true)
+      return Math.min(LOGIN_EVERY_MS * 2 ** (n - 1), 15e3)
+    },
+  })
 }
 
 // ------------------------------------------------------------------ rehearsal (signed out, made up)
@@ -669,11 +842,11 @@ function drawQr(text) {
 const howTo = () => T.pair.howTo.map((part, i) => i % 2 ? el('b', {}, part) : part)
 
 async function pairScreenView() {
-  clearTimeout(pollTimer)
+  endWait()
   const r = await rawApi('POST', '/api/pair/start', {})
   const chars = r.code.replace(/[^A-Z0-9]/gi, '').split('')
   let st = status(T.pair.waiting, true)
-  const voltar = el('button', { type: 'button', class: 'btn btn-ghost pair-back', onclick: () => { clearTimeout(pollTimer); loginView() } }, icon('back'), el('span', {}, T.back))
+  const voltar = el('button', { type: 'button', class: 'btn btn-ghost pair-back', onclick: () => { endWait(); loginView() } }, icon('back'), el('span', {}, T.back))
   cover([
     el('span', { class: 'caps' }, T.pair.kicker),
     el('h1', {}, T.pair.title),
@@ -683,28 +856,35 @@ async function pairScreenView() {
     voltar,
   ], true)
   const say = (text, live) => { const n = status(text, live); st.replaceWith(n); st = n }
-  const poll = async () => {
-    let s
-    // a screen is unattended: a network blip must not stop the polling for good
-    try { s = await rawApi('POST', '/api/pair/status', { secret: r.secret }) } catch (e) {
-      if (e instanceof ApiError && e.status === 404) return pairScreenView()
+  // a screen is unattended: a fresh code by itself, and again later if the portal does not answer
+  const fresh = () => pairScreenView().catch(() => {
+    say(T.offline)
+    const t = setTimeout(fresh, PAIR_RETRY_MS)
+    endWait = () => clearTimeout(t)
+  })
+  keepAsking(() => ['POST', '/api/pair/status', { secret: r.secret }], {
+    first: 3000,
+    onAnswer: (s) => {
+      if (s.status === 'ok') { location.replace(nextPath() || '/'); return null }
+      if (s.status === 'expired') { fresh(); return null }
+      say(T.pair.status[s.status] || T.pair.waiting, s.status === 'waiting')
+      return s.status === 'waiting' ? 3000 : null
+    },
+    onTrouble: (e) => {
+      // a network blip must not stop the polling for good
+      if (e instanceof ApiError && e.status === 404) { fresh(); return null }
       say(T.offline)
-      pollTimer = setTimeout(poll, 5000)
-      return
-    }
-    if (s.status === 'ok') { location.replace(nextPath() || '/'); return }
-    if (s.status === 'expired') return pairScreenView() // a fresh code, the screen stays unattended
-    say(T.pair.status[s.status] || T.pair.waiting, s.status === 'waiting')
-    if (s.status === 'waiting') pollTimer = setTimeout(poll, 3000)
-  }
-  pollTimer = setTimeout(poll, 3000)
+      return e instanceof ApiError && e.status === 429 ? PAIR_RETRY_MS : 5000
+    },
+  })
 }
+const PAIR_RETRY_MS = 30e3
 
 // ------------------------------------------------------------------ pairing prepared by a house agent (screen side)
 // The agent opened "/#screen_ticket=…" on this screen. The ticket works once, so it leaves the
 // address bar at once; the screen then waits for the owner's Face ID.
 async function screenTicketView(ticket) {
-  clearTimeout(pollTimer)
+  endWait()
   history.replaceState(null, '', '/')
   let r
   try { r = await rawApi('POST', '/api/pair/claim', { ticket }) } catch (e) {
@@ -715,19 +895,20 @@ async function screenTicketView(ticket) {
   let st = status(T.agentReq.screenWaiting, true)
   cover([el('span', { class: 'caps' }, T.pair.kicker), el('h1', {}, r.name), el('p', { class: 'sub' }, T.agentReq.screenHowTo), st], true)
   const say = (text, live) => { const n = status(text, live); st.replaceWith(n); st = n }
-  const poll = async () => {
-    let s
-    try { s = await rawApi('POST', '/api/pair/status', { secret: r.secret }) } catch (e) {
-      if (e instanceof ApiError && e.status === 404) { say(T.agentReq.screenStatus.refused); return }
+  keepAsking(() => ['POST', '/api/pair/status', { secret: r.secret }], {
+    first: 3000,
+    onAnswer: (s) => {
+      if (s.status === 'ok') { location.replace(next); return null }
+      if (s.status === 'waiting') { say(T.agentReq.screenWaiting, true); return 3000 }
+      say(T.agentReq.screenStatus[s.status] || T.agentReq.screenStatus.refused)
+      return null
+    },
+    onTrouble: (e) => {
+      if (e instanceof ApiError && e.status === 404) { say(T.agentReq.screenStatus.refused); return null }
       say(T.offline)
-      pollTimer = setTimeout(poll, 5000)
-      return
-    }
-    if (s.status === 'ok') { location.replace(next); return }
-    if (s.status === 'waiting') { say(T.agentReq.screenWaiting, true); pollTimer = setTimeout(poll, 3000); return }
-    say(T.agentReq.screenStatus[s.status] || T.agentReq.screenStatus.refused)
-  }
-  pollTimer = setTimeout(poll, 3000)
+      return e instanceof ApiError && e.status === 429 ? PAIR_RETRY_MS : 5000
+    },
+  })
 }
 
 // ------------------------------------------------------------------ Face ID before entering a tab (D9)
@@ -1274,7 +1455,7 @@ function loading() {
 }
 
 async function start() {
-  clearTimeout(pollTimer)
+  endWait()
   $index = null
   const ticket = new URLSearchParams(location.hash.slice(1)).get('screen_ticket')
   if (ticket) return guarded(() => screenTicketView(ticket.slice(0, 64)))
@@ -1325,7 +1506,7 @@ async function pollRequests() {
   if (pollingRequests || document.hidden || !$index || !ME || !ME.admin || !document.body.classList.contains('account')) return
   pollingRequests = true
   try {
-    const fresh = await rawApi('GET', '/api/admin/requests')
+    const fresh = await rawApi('GET', '/api/admin/requests', undefined, { timeout: 10e3 })
     const ids = (l) => l.map((r) => r.id).join(',')
     if (!Array.isArray(fresh) || ids(fresh) === ids(D.requests || [])) return
     D.requests = fresh

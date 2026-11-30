@@ -11,7 +11,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 export async function launch() {
   const dir = mkdtempSync(join(tmpdir(), 'a5-chrome-'))
-  const proc = spawn(CHROME, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${dir}`, '--no-first-run', '--no-default-browser-check', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] })
+  // pages stay visible (document.hidden false) whatever other pages do: headless Chrome would
+  // otherwise hide a page it thinks is covered, and pages that wait for the screen would wait
+  const proc = spawn(CHROME, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${dir}`, '--no-first-run', '--no-default-browser-check',
+    '--disable-backgrounding-occluded-windows', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] })
   const wsUrl = await new Promise((resolve, reject) => {
     let buf = ''
     const t = setTimeout(() => reject(new Error('chrome did not start')), 15000)
@@ -43,8 +46,9 @@ export async function launch() {
 }
 
 // One isolated browser context (own cookies and storage) with one page.
-export async function page(b, base, cookie, { touch = false, scheme = null } = {}) {
-  const { browserContextId } = await b.send('Target.createBrowserContext')
+// `context`: open the page in the browser context of another page (same cookies and storage: another tab)
+export async function page(b, base, cookie, { touch = false, scheme = null, context = null } = {}) {
+  const { browserContextId } = context ? { browserContextId: context } : await b.send('Target.createBrowserContext')
   const { targetId } = await b.send('Target.createTarget', { url: 'about:blank', browserContextId })
   const { sessionId } = await b.send('Target.attachToTarget', { targetId, flatten: true })
   const s = (m, p) => b.send(m, p, sessionId)
@@ -103,7 +107,7 @@ export async function page(b, base, cookie, { touch = false, scheme = null } = {
     const { writeFileSync } = await import('node:fs')
     writeFileSync(file, Buffer.from(data, 'base64'))
   }
-  return { evaluate, waitFor, go, key, log, drag, lift, shot, send: s, requests }
+  return { evaluate, waitFor, go, key, log, drag, lift, shot, send: s, requests, sessionId, context: browserContextId }
 }
 
 // Pull to refresh on one page: true when a long pull reloads it (a marker set on the page is gone).
@@ -533,6 +537,134 @@ export async function entryChecks({ base, check, owner, cred, age, stale, restor
       calls.filter((c) => c.startsWith('fetch POST /api/admin/groups/')).length === 1, [calls, a.log])
   } finally {
     await restore()
+    b.close()
+  }
+}
+
+// The sign-in page keeps waiting for the WhatsApp message through what a phone does to a page:
+// a status request that fails, one that never answers, a 429, a reload, another tab of the portal.
+// (iOS Safari freezes a tab that is off screen and may reload it when it comes back: a page that
+// stopped asking after one bad answer, or that lost its secret, never signed in.)
+// robot(code, phone): confirms the code as the reader would. reset(): clears the hourly counters.
+// hold(phone): makes the next robot call for this admin number land inside the 10-minute window.
+export async function signInWaitChecks({ base, check, robot, reset, hold, phone, admin }) {
+  if (!existsSync(CHROME)) { console.log('skip sign-in wait checks: Chrome not found (set CHROME)'); return }
+  const b = await launch()
+  const IN = `!!document.querySelector('.sheet .done-mark') || !!document.querySelector('.sheet .faceid-mark') || /^\\/(tab-|conta)/.test(location.pathname)`
+  const codeOn = (p) => p.evaluate(`document.querySelector('.bubble .code')?.textContent || ''`)
+  const ask = async (p, number = phone) => {
+    await p.go('/')
+    await p.waitFor(`!!document.querySelector('#phone')`)
+    await p.evaluate(`document.querySelector('#phone').value = '${number}'; document.querySelector('form').requestSubmit()`)
+    await p.waitFor(`!!document.querySelector('.bubble .code')`)
+    return codeOn(p)
+  }
+  // the page's status requests, each one: 'fail' (connection reset), 'hold' (never answered),
+  // '429' (made-up rate limit), anything else goes through
+  const intercept = async (p, decide) => {
+    await p.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/login/status*', requestStage: 'Request' }] })
+    b.listeners.push((m) => {
+      if (m.sessionId !== p.sessionId || m.method !== 'Fetch.requestPaused') return
+      const requestId = m.params.requestId
+      const what = decide()
+      if (what === 'hold') return
+      const send = what === 'fail' ? p.send('Fetch.failRequest', { requestId, errorReason: 'ConnectionReset' })
+        : what === '429' ? p.send('Fetch.fulfillRequest', { requestId, responseCode: 429, responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+          body: Buffer.from(JSON.stringify({ error: 'too_fast', retry_after: 60 })).toString('base64') })
+          : p.send('Fetch.continueRequest', { requestId })
+      send.catch(() => {})
+    })
+  }
+  try {
+    {
+      await reset()
+      const p = await page(b, base, null, { touch: true })
+      let n = 0
+      await intercept(p, () => (++n <= 2 ? 'fail' : 'go'))
+      const code = await ask(p)
+      await sleep(3000)
+      await robot(code, phone)
+      check('sign-in: two failed status requests do not end the wait', await p.waitFor(IN, 20000), await p.evaluate(`document.querySelector('.status-text')?.textContent`))
+      check('sign-in: done, nothing left on the device', (await p.evaluate(`localStorage.getItem('a5.signIn')`)) === null)
+    }
+    {
+      // on a phone the WhatsApp button stays in the tab that waits; on a computer it opens a tab of its own
+      await reset()
+      const phoneP = await page(b, base, null, { touch: true })
+      await ask(phoneP)
+      const deskP = await page(b, base, null)
+      await ask(deskP)
+      const target = (x) => x.evaluate(`document.querySelector('a.btn-wa').getAttribute('target')`)
+      check('sign-in: WhatsApp button in the same tab on a phone, a new tab on a computer', (await target(phoneP)) === null && (await target(deskP)) === '_blank',
+        [await target(phoneP), await target(deskP)])
+    }
+    {
+      await reset()
+      const p = await page(b, base, null, { touch: true })
+      let n = 0
+      await intercept(p, () => (++n === 1 ? 'hold' : 'go'))
+      const code = await ask(p)
+      await robot(code, phone)
+      check('sign-in: a status request that never answers does not freeze the wait', await p.waitFor(IN, 25000), await p.evaluate(`document.querySelector('.status-text')?.textContent`))
+    }
+    {
+      await reset()
+      const p = await page(b, base, null, { touch: true })
+      let n = 0
+      await intercept(p, () => (++n === 1 ? '429' : 'go'))
+      const code = await ask(p)
+      await sleep(3000) // the 429 came: the page waits a minute before asking again
+      check('sign-in: a 429 is said and the wait goes on', (await p.evaluate(`document.querySelector('.status-text')?.textContent`)) === await p.evaluate('A5_TEXT.status.busy'))
+      await robot(code, phone)
+      await p.evaluate(`window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))`)
+      check('sign-in: back on screen, it asks again at once', await p.waitFor(IN, 6000))
+    }
+    {
+      await reset()
+      const p = await page(b, base, null, { touch: true })
+      const code = await ask(p)
+      await p.go('/')
+      check('sign-in: a reload keeps the same code on screen', await p.waitFor(`document.querySelector('.bubble .code')?.textContent === '${code}'`, 5000), await codeOn(p))
+      await robot(code, phone)
+      check('sign-in: ...and signs in when the message arrives', await p.waitFor(IN, 10000))
+    }
+    {
+      await reset()
+      // the tab that asked is off screen (its requests never answer); the person opens the portal in another tab
+      const p1 = await page(b, base, null, { touch: true })
+      const code = await ask(p1)
+      await intercept(p1, () => 'hold')
+      const p2 = await page(b, base, null, { touch: true, context: p1.context })
+      await p2.go('/')
+      check('sign-in: another tab of the portal carries on with the same code', await p2.waitFor(`document.querySelector('.bubble .code')?.textContent === '${code}'`, 5000), await codeOn(p2))
+      await robot(code, phone)
+      check('sign-in: ...and signs in there', await p2.waitFor(IN, 10000))
+      check('sign-in: the first tab follows', await p1.waitFor(IN, 10000))
+    }
+    {
+      await reset()
+      const p = await page(b, base, null, { touch: true })
+      const code = await ask(p)
+      await p.evaluate(`document.querySelector('.sheet button.back').click()`)
+      check('sign-in: "back" forgets the code on this device', await p.waitFor(`!!document.querySelector('#phone') && localStorage.getItem('a5.signIn') === null`, 3000))
+      await p.go('/')
+      check('sign-in: ...and a reload shows the number again', await p.waitFor(`!!document.querySelector('#phone')`, 5000))
+      void code
+    }
+    {
+      // an admin who signed in by WhatsApp less than 10 minutes ago: the page says when to send again
+      await reset()
+      const p = await page(b, base, null, { touch: true })
+      const code = await ask(p, admin)
+      await hold(admin)
+      const r = await robot(code, admin)
+      const at = r && r.retry_at
+      check('sign-in: admin window: the robot says when it ends', typeof at === 'string', r)
+      const want = await p.evaluate(`typeof A5_TEXT.status.hold === 'function' && A5_TEXT.status.hold(new Date('${at}').toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }))`)
+      check('sign-in: admin window: the page says when to send the message again', await p.waitFor(`document.querySelector('.status-text')?.textContent === ${JSON.stringify(want)}`, 8000),
+        await p.evaluate(`document.querySelector('.status-text')?.textContent`))
+    }
+  } finally {
     b.close()
   }
 }

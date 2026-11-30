@@ -3,7 +3,7 @@
 import { webcrypto as wc } from 'node:crypto'
 import http from 'node:http'
 import { execFileSync } from 'node:child_process'
-import { agentPairChecks, browserChecks, entryChecks } from './test_browser.mjs'
+import { agentPairChecks, browserChecks, entryChecks, signInWaitChecks } from './test_browser.mjs'
 
 const BASE = process.env.BASE
 const ROBO_KEY = process.env.ROBO_KEY
@@ -138,6 +138,8 @@ check('new-device alert shown', me.alerts?.length === 1, me.alerts)
 // a second owner login inside 10 minutes is refused by the worker
 const o2 = await signIn(client(), OWNER, OWNER, true)
 check('owner 1 per 10 min', o2.robot.data?.reason === 'admin_limit', o2.robot.data)
+check('admin_limit says when the window ends', /^\d{4}-\d\d-\d\dT\d\d:\d0:00\.000Z$/.test(o2.robot.data?.retry_at || ''), o2.robot.data)
+check('the page of that code learns when to send it again', o2.status.data.status === 'waiting' && o2.status.data.hold_until === o2.robot.data?.retry_at, o2.status.data)
 
 // weak session: reads yes, writes no
 check('weak admin read ok', (await owner.req('GET', '/api/admin/people')).status === 200)
@@ -1192,6 +1194,16 @@ const strongNow = async () => {
 await browserChecks({ base: BASE, check, owner: owner.cookie, resident: resident.cookie, screen: tv3.cookie, strong: strongNow,
   approve: async (code) => check('browser pairing approved', (await owner.req('POST', '/api/admin/pair', { code, name: 'TV deep link' })).status === 200) })
 {
+  // the sign-in page keeps waiting through failed, unanswered and refused requests, reloads and tabs
+  const WAITER = '5561900000031'
+  await strongNow()
+  check('a resident for the sign-in wait checks', (await owner.req('POST', '/api/admin/people', { name: 'Waiter', phone: WAITER, groups: ['residents'] })).status === 200)
+  await signInWaitChecks({ base: BASE, check, phone: WAITER, admin: OWNER,
+    robot: async (code, phone) => (await robot({ code, phone, msg_id: 'wait-' + Math.random(), self_chat: phone === OWNER })).data,
+    reset: async () => d1(`DELETE FROM rate_limits WHERE bucket LIKE 'start-%' OR bucket LIKE 'robot%' OR bucket LIKE 'status-ip:%'`),
+    hold: async (phone) => d1(`INSERT INTO rate_limits (bucket, hour, n) VALUES ('robot-admin:${phone}', '${new Date().toISOString().slice(0, 15)}', 1) ON CONFLICT (bucket, hour) DO UPDATE SET n = 1`) })
+}
+{
   // Face ID on entry in place, in Chrome: the owner's tab-b entries aged past 4 h, then put back
   const sidB = (await owner.req('GET', '/api/me')).data.session_id
   const keep = d1json(`SELECT id, granted_at, used_at FROM tab_entries WHERE session_id = ${sidB} AND tab = 'tab-b'`)
@@ -1617,6 +1629,41 @@ await new Promise((r) => setTimeout(r, 500))
 const watched = ((await owner.req('GET', '/api/me')).data.alerts || []).filter((a) => a.kind === 'tab_watch')
 check('watch: one warning for the good code, run twice', watched.length === 1 && watched[0].label === 'tab-a:bridge_silent:2026-01-01T00:00:00.000Z', JSON.stringify(watched))
 check('watch: residents get none', !((await resident.req('GET', '/api/me')).data.alerts || []).some((a) => a.kind === 'tab_watch'))
+
+// a code the robot confirmed is picked up for 10 minutes after that, even past its own expiry
+{
+  d1(`DELETE FROM rate_limits WHERE bucket LIKE 'start-%' OR bucket LIKE 'robot%'`)
+  const confirmLast = async (c) => {
+    const s = await c.req('POST', '/api/login/start', { phone: RESIDENT })
+    const r = await robot({ code: /A5-[A-Z0-9]{4}/.exec(s.data.message)[0], phone: RESIDENT, msg_id: 'late-' + Math.random() })
+    const id = d1json(`SELECT MAX(id) AS id FROM login_codes`)[0].id
+    return { s, r, id }
+  }
+  const late = client()
+  const l1 = await confirmLast(late)
+  d1(`UPDATE login_codes SET expires_at = '${new Date(Date.now() - 60e3).toISOString()}' WHERE id = ${l1.id}`)
+  check('confirmed code picked up after its own expiry', l1.r.data?.ok === true && (await late.req('POST', '/api/login/status', { secret: l1.s.data.secret })).data.status === 'ok')
+  const late2 = client()
+  const l2 = await confirmLast(late2)
+  const old = new Date(Date.now() - 11 * 60e3).toISOString()
+  d1(`UPDATE login_codes SET expires_at = '${old}', confirmed_at = '${old}' WHERE id = ${l2.id}`)
+  check('...but not 10 minutes after the robot saw it', (await late2.req('POST', '/api/login/status', { secret: l2.s.data.secret })).data.status === 'expired')
+  // the reader's watchdog: confirmed codes nobody picked up
+  const unpicked = () => fetch(BASE + '/robo/login/unpicked', { headers: { 'X-A5-Robot-Key': ROBO_KEY } }).then((r) => r.json())
+  const before = await unpicked()
+  const late3 = client()
+  const l3 = await confirmLast(late3)
+  d1(`UPDATE login_codes SET confirmed_at = '${new Date(Date.now() - 5 * 60e3).toISOString()}' WHERE id = ${l3.id}`)
+  const seen = await unpicked()
+  check('watchdog: a confirmed code nobody picked up is counted', seen.unpicked === before.unpicked + 1 && typeof seen.newest === 'string', [before, seen])
+  check('watchdog: picked up, it is no longer counted', (await late3.req('POST', '/api/login/status', { secret: l3.s.data.secret })).data.status === 'ok' &&
+    (await unpicked()).unpicked === before.unpicked)
+  check('watchdog: wrong key = 401', (await fetch(BASE + '/robo/login/unpicked', { headers: { 'X-A5-Robot-Key': 'pa5_robo_wrong' } })).status === 401)
+  check('watchdog: no key = 401', (await fetch(BASE + '/robo/login/unpicked')).status === 401)
+  check('watchdog: only GET', (await fetch(BASE + '/robo/login/unpicked', { method: 'POST', headers: { 'X-A5-Robot-Key': ROBO_KEY } })).status === 404)
+  // these sign-ins used up the resident's hourly robot quota: give it back for the checks below
+  d1(`DELETE FROM rate_limits WHERE bucket LIKE 'start-%' OR bucket LIKE 'robot%'`)
+}
 
 // logout
 check('logout clears cookie', /Max-Age=0/.test((await resident.req('POST', '/api/logout', {})).setCookie || ''))
