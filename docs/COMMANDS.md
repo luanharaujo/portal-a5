@@ -42,7 +42,8 @@ Each tab lists its actions under `commands`. The list lives in the deploy config
 | `returns` | result fields the caller gets back (strings up to 80, numbers, booleans) | none |
 | `passkey` | `"<n>m"` (1 to 60): on top of the level, a passkey check on this very browser session within that time, for anyone who runs it, admins included (section 3). Only on `common` or `admin`; never for screens or keys (`screens: true` or `shortcut: true` next to it drops the action) | none |
 | `windowOnly` | `true` (needs `passkey`): the action exists only to open the tab's own Face ID window (`/<tab>/_passkey/*`, `identity.passkey_until`); `/_cmd` answers 404 `unknown_action` before the tab is called. Not with `keyWriteOnly` | false |
-| `persons` | `[<person id>, ...]` (1 to 4): an action only for named people (a reading or a command). Only on an `admin` action with `"shortcut": false`, no `screens`, `passkey`, `keyWriteOnly`, `windowOnly` or `returns` (otherwise the action is dropped). Anyone else, a screen, a key and "see as" never get it: not in `identity.actions`, 403 `admin_only` on a command. A listed person runs it as any `admin` action (Face ID window, `passkey_required` when closed). Ids live in the deploy configuration, not here | anyone the level allows |
+| `persons` | `[<person id>, ...]` (1 to 4): an action only for named people (a reading or a command). Only on an `admin` action with `"shortcut": false`, no `screens`, `passkey`, `keyWriteOnly`, `windowOnly` or `returns` (otherwise the action is dropped). Anyone else, a screen, a key and "see as" never get it: not in `identity.actions`, 403 `admin_only` on a command. A listed person runs it as any `admin` action (Face ID window, `passkey_required` when closed), unless it has `ownProof`. Ids live in the deploy configuration, not here | anyone the level allows |
+| `ownProof` | `true`: the portal asks for no admin Face ID window on this action. Use it only when the call carries its own proof, which the program behind the tab must verify (for example a WebAuthn assertion checked against a key pinned on that computer; the portal does not check it), or when the action can only deny a request or turn a feature off. Only on an `admin` action with `persons`, `"shortcut": false`, no `screens`, `passkey`, `keyWriteOnly`, `windowOnly` or `returns` (otherwise the action is dropped). Never in "see as" (403 `admin_only`). The only actions that may hold `b64url` parameters | false |
 | `keyWriteOnly` | `true`: the one way a Shortcuts key reaches a tab with Face ID on entry (section 5). The key holds this action alone, the tab sees `identity.actions` = this action only, and the key gets `{ok, id}` back, nothing more. Not with `shortcut: false`, `sensitive`, `passkey`, `screens: true` or `returns` (any of them drops the action). On a tab without Face ID on entry it changes nothing except that the key's answer is `{ok, id}` | false |
 
 ### Text parameter (narrow door)
@@ -56,6 +57,10 @@ Each tab lists its actions under `commands`. The list lives in the deploy config
 Prefer absolute states (`on`/`off`) to a toggle: a command repeated or arriving twice then does no harm. A reading (is the TV on?) is never a command: it goes in the tab's `state`, where the tab decides who sees it.
 
 Action names: `^[a-z][a-z0-9_]{0,39}$`, at most 40 per tab. A malformed action is dropped (it never turns into a looser one). An unknown field drops the action.
+
+### Opaque bytes parameter (`b64url`, a second narrow door)
+
+`{"b64url": N}` (1 to 2048 characters) is base64url without padding (`^[A-Za-z0-9_-]+$`), never normalized or cut: a longer or malformed value is `bad_param`. It is not text: it is allowed only on an `ownProof` action, and it may reach a house bridge, which must hand it only to a program that verifies it cryptographically (for example the `authenticatorData`, `clientDataJSON`, signature and credential id of a WebAuthn assertion, checked against a key pinned on that computer). The portal does not interpret it. The audit and the `commands` table keep `[b64:<length>]`.
 
 ## 3. Levels
 

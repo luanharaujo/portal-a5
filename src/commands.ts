@@ -10,6 +10,10 @@
 // windowOnly). The value is checked here for size and control characters and never leaves the tab:
 // the audit and the commands table keep its length only. `min` sets a smallest size; with
 // `letters: true` the text is narrower still: normalized (NFC, spaces collapsed), letters and spaces only.
+// A second narrow door, `b64url`: opaque base64url bytes of a bounded size, only on an `ownProof` action (named
+// people, page only). It may reach a bridge because it is not text: the bridge must hand it only to a program that
+// verifies it (such as a WebAuthn assertion checked against a key pinned on that computer). The audit keeps its
+// length only.
 
 export type Level = 'common' | 'admin' | 'sensitive'
 
@@ -18,6 +22,7 @@ export type ParamSpec =
   | { int: [number, number] }
   | { bool: true }
   | { text: number; letters?: true; min?: number }
+  | { b64url: number }
 
 export interface CommandSpec {
   level: Level
@@ -45,6 +50,12 @@ export interface CommandSpec {
   // only opens the tab's own Face ID window (`passkey`): the tab checks identity.passkey_until on its
   // own routes; /_cmd refuses it before the tab is called
   windowOnly: boolean
+  // No admin passkey window from the portal on this action. Only for a call that carries its own proof, which the
+  // program behind the tab must verify (a WebAuthn assertion checked against a key pinned there; the portal does not
+  // check it), or for an action that can only deny a request or turn a feature off. The catalog author answers for
+  // that. Only with `persons` on an admin page-only action: no key, no screen, no passkey, no
+  // keyWriteOnly/windowOnly, no returns. Never in "see as". The only actions that may hold `b64url` params.
+  ownProof: boolean
 }
 
 export type Catalog = Record<string, CommandSpec>
@@ -56,6 +67,8 @@ const MAX_ACTIONS = 40
 const MAX_PARAMS = 8
 const MAX_ENUM = 16
 export const TEXT_MAX = 4000
+export const B64URL_MAX = 2048
+const B64URL_RE = /^[A-Za-z0-9_-]+$/
 const MAX_RETURNS = 8
 const DEFAULT_PER_HOUR = 20
 const MAX_PER_HOUR = 120
@@ -90,6 +103,7 @@ function parseParam(v: unknown): ParamSpec | null {
     return { int: [a as number, b as number] }
   }
   if (v.bool === true) return { bool: true }
+  if (typeof v.b64url === 'number' && Number.isSafeInteger(v.b64url) && v.b64url >= 1 && v.b64url <= B64URL_MAX) return { b64url: v.b64url }
   if (typeof v.text === 'number' && Number.isSafeInteger(v.text) && v.text >= 1 && v.text <= TEXT_MAX) return { text: v.text }
   return null
 }
@@ -99,14 +113,18 @@ export const hasText = (spec: CommandSpec) => Object.values(spec.params).some((p
 // What the audit and the commands table keep of a call: text values become their length.
 export function redactParams(spec: CommandSpec, params: Record<string, string | number | boolean>): Record<string, string | number | boolean> {
   const out: Record<string, string | number | boolean> = {}
-  for (const [k, v] of Object.entries(params)) out[k] = spec.params[k] && 'text' in spec.params[k] && typeof v === 'string' ? `[text:${[...v].length}]` : v
+  for (const [k, v] of Object.entries(params)) {
+    const p = spec.params[k]
+    out[k] = p && 'text' in p && typeof v === 'string' ? `[text:${[...v].length}]`
+      : p && 'b64url' in p && typeof v === 'string' ? `[b64:${v.length}]` : v
+  }
   return out
 }
 
 // One action from the configuration. Anything malformed drops the action (never a looser one).
 function parseSpec(v: unknown): CommandSpec | null {
   if (!isObj(v)) return null
-  const allowed = ['level', 'params', 'perHour', 'gap', 'screens', 'shortcut', 'returns', 'passkey', 'keyWriteOnly', 'windowOnly', 'persons']
+  const allowed = ['level', 'params', 'perHour', 'gap', 'screens', 'shortcut', 'returns', 'passkey', 'keyWriteOnly', 'windowOnly', 'persons', 'ownProof']
   if (Object.keys(v).some((k) => !allowed.includes(k))) return null
   if (v.level !== 'common' && v.level !== 'admin' && v.level !== 'sensitive') return null
   const level = v.level as Level
@@ -152,6 +170,11 @@ function parseSpec(v: unknown): CommandSpec | null {
     (v.shortcut !== false || v.screens === true || level === 'sensitive' || v.windowOnly != null)) return null
   if (v.windowOnly != null && (v.windowOnly !== true || v.passkey == null || v.keyWriteOnly === true)) return null
 
+  // ownProof: only `true`, only on an admin page-only action for named people; b64url params only there
+  if (v.ownProof != null && (v.ownProof !== true || level !== 'admin' || v.persons == null || v.shortcut !== false ||
+    v.screens === true || v.passkey != null || v.keyWriteOnly != null || v.windowOnly != null || v.returns != null)) return null
+  if (Object.values(params).some((p) => 'b64url' in p) && v.ownProof !== true) return null
+
   // persons: 1 to 4 person ids; only on an admin action that is page-only (shortcut false, never a
   // screen, no passkey/keyWriteOnly/windowOnly/returns): only those people run it
   let persons: number[] = []
@@ -181,7 +204,7 @@ function parseSpec(v: unknown): CommandSpec | null {
     if (!v.returns.every((r) => typeof r === 'string' && PARAM_RE.test(r) && !BAD.includes(r))) return null
     returns = [...new Set(v.returns as string[])]
   }
-  return { level, params, perHour, gap, screens, shortcut, returns, passkey, keyWriteOnly: v.keyWriteOnly === true, windowOnly: v.windowOnly === true, persons }
+  return { level, params, perHour, gap, screens, shortcut, returns, passkey, keyWriteOnly: v.keyWriteOnly === true, windowOnly: v.windowOnly === true, persons, ownProof: v.ownProof === true }
 }
 
 // The `commands` field of one tab. A bad action is dropped; a bad catalog is empty.
@@ -226,6 +249,9 @@ export function checkParams(spec: CommandSpec, raw: unknown): { params: Record<s
     } else if ('text' in p) {
       // letters, digits and punctuation; line breaks and tabs are fine, other control characters are not
       if (typeof val !== 'string' || [...val].length > p.text || [...val].length < (p.min ?? 0) || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u2028\u2029]/.test(val) || /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(val)) return { error: 'bad_param' }
+    } else if ('b64url' in p) {
+      // opaque bytes: base64url alphabet only, no padding, bounded; never normalized or cut
+      if (typeof val !== 'string' || val.length < 1 || val.length > p.b64url || !B64URL_RE.test(val)) return { error: 'bad_param' }
     } else if ('int' in p) {
       if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < p.int[0] || val > p.int[1]) return { error: 'bad_param' }
     } else if (typeof val !== 'boolean') return { error: 'bad_param' }
@@ -331,6 +357,8 @@ export function refusal(tab: string, action: string, spec: CommandSpec, c: Calle
   // an action for named people: anyone else, and "see as", never gets it (not even as a hint)
   if (spec.persons.length && (c.rehearsal || c.person == null || !spec.persons.includes(c.person))) return 'admin_only'
   if (spec.level !== 'common' && !c.admin) return 'admin_only'
+  // the proof travels in the call (the program behind the tab must verify it), or the action only denies or switches off
+  if (spec.ownProof) return c.credential === 'browser' && !c.rehearsal ? null : 'admin_only'
   if (spec.level === 'admin' && !(c.adminFresh || c.strong)) return 'passkey_required'
   if (spec.level === 'sensitive' && !c.strong) return 'passkey_required'
   return passkeyWindowOk(spec, c) ? null : 'passkey_required'
