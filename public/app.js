@@ -663,6 +663,8 @@ function waitForMessage(p) {
   }
   sendView()
   waitingFor = p.secret
+  // a code taken up again here (reload, another tab) is this page's code: asking anew retires it
+  lastSecret = p.secret
   keepAsking(() => ['POST', '/api/login/status', { secret: p.secret, mode: MODE }], {
     first: LOGIN_EVERY_MS,
     onStop: () => { if (waitingFor === p.secret) waitingFor = null },
