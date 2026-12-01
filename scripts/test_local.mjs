@@ -1195,7 +1195,7 @@ await browserChecks({ base: BASE, check, owner: owner.cookie, resident: resident
   approve: async (code) => check('browser pairing approved', (await owner.req('POST', '/api/admin/pair', { code, name: 'TV deep link' })).status === 200) })
 {
   // the sign-in page keeps waiting through failed, unanswered and refused requests, reloads and tabs
-  const WAITER = '5561900000031'
+  const WAITER = '5561900000041'
   await strongNow()
   check('a resident for the sign-in wait checks', (await owner.req('POST', '/api/admin/people', { name: 'Waiter', phone: WAITER, groups: ['residents'] })).status === 200)
   await signInWaitChecks({ base: BASE, check, phone: WAITER, admin: OWNER,
