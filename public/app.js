@@ -132,7 +132,7 @@ async function rawApi(method, path, body, { signal, timeout } = {}) {
   if (timeout) {
     const c = new AbortController()
     timer = setTimeout(() => c.abort(), timeout)
-    if (signal) signal.addEventListener('abort', () => c.abort())
+    if (signal) signal.addEventListener('abort', () => c.abort(), { once: true })
     opts.signal = c.signal
   } else if (signal) opts.signal = signal
   try {

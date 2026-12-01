@@ -58,8 +58,8 @@ window.T = {
     retrying: 'Sem resposta do portal. Tentando de novo…',
     busy: 'Muitas consultas agora. Já tento de novo…',
     lost: 'Este pedido não existe mais. Volte e peça outro código.',
-    // the owner signs in at most once every 10 minutes: the message arrived, send it again later
-    hold: (t) => `Sua mensagem chegou, mas o dono entra uma vez a cada 10 minutos. Mande de novo às ${t}.`,
+    // an admin number signs in at most once every 10 minutes: the message arrived, send it again later
+    hold: (t) => `Sua mensagem chegou, mas este número entra uma vez a cada 10 minutos. Mande de novo às ${t}.`,
     holdOver: 'Já pode mandar a mensagem de novo.',
   },
   nav: { devices: 'Meus aparelhos', admin: 'Pessoas e grupos', logout: 'Sair deste aparelho' },
