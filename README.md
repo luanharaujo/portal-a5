@@ -17,7 +17,9 @@ There is no password and no SMS. The sign-in is inverted: the page shows a ready
 
 1. The page posts the typed number and a Turnstile token to `POST /api/login/start` and gets a one-time code (`A5-XXXX`, 10 minutes), a tab secret and a `wa.me` link with the exact phrase `Entrar no Portal A5: A5-XXXX`. Known and unknown numbers get the same answer. Asking again retires the code made by that same page (it sends the old secret as `previous`) and no other one.
 2. The person sends the phrase. The reader matches the whole text and calls `POST /robo/login`.
-3. The page polls `POST /api/login/status` with its secret. On `ok` the code is burned and the session cookie is set.
+3. The page polls `POST /api/login/status` with its secret. On `ok` the code is burned and the session cookie is set. A confirmed code can still be picked up for 10 minutes after the robot saw it, even past its own 10 minutes.
+
+The page keeps the sign-in on its way (code, phrase and secret) in `localStorage` until it ends, so a reload, a tab the phone put to sleep or another tab of the portal carries on with it. Every status request has a 10-second deadline; a failed or unanswered one only delays the next; the page asks again as soon as it is back on screen (`visibilitychange`, `pageshow`, `focus`, `online`). Only an answer from the server ends the wait. Screen pairing waits the same way.
 
 If the sender is not the number that was typed, or is unknown, nobody signs in: the code turns into a pending request and the owner approves or refuses it. Approving signs the waiting tab in as the sender.
 
@@ -33,7 +35,14 @@ Content-Type: application/json
 {"code": "A5-XXXX", "phone": "<digits, country code first>", "msg_id": "<message id>", "self_chat": false}
 ```
 
-`self_chat: true` means the owner's own "message yourself" chat and is accepted only with the owner's number. Answers are always 200 with `{"ok": true, "device", "requested_at"}` or `{"ok": false, "reason"}`, plus `"repeated": true` when the code was already handled. `reason` is one of `invalid_code`, `awaiting_owner`, `blocked`, `sender_limit`, `total_limit`, `admin_limit`, `too_many_pending`. `device` is the device that asked for the code. Bad key: 401. The key opens this route and nothing else.
+`self_chat: true` means the owner's own "message yourself" chat and is accepted only with the owner's number. Answers are always 200 with `{"ok": true, "device", "requested_at"}` or `{"ok": false, "reason"}`, plus `"repeated": true` when the code was already handled. `reason` is one of `invalid_code`, `awaiting_owner`, `blocked`, `sender_limit`, `total_limit`, `admin_limit`, `too_many_pending`. `admin_limit` also carries `retry_at`, the end of the 10-minute window; the page whose code it was shows that time and the code lives until 5 minutes after it. `device` is the device that asked for the code. Bad key: 401. The key opens these two routes and nothing else.
+
+```
+GET /robo/login/unpicked
+X-A5-Robot-Key: <ROBOT_LOGIN_KEY>
+```
+
+Answers `{"unpicked": n, "newest": "<ISO time or null>"}`: codes the robot confirmed in the last day that no page picked up within 3 minutes. The reader's watchdog uses it to notice a page that stopped waiting.
 
 Limits in the Worker, on top of whatever the reader does: 3 accepted calls per sender per hour and one sign-in every 10 minutes for admin numbers. A shared total of 30 per hour counts every other call; the one it never holds back is a live code sent from the number typed by a person who is already registered (or the owner) and not blocked. A number the portal does not know yet counts toward it.
 

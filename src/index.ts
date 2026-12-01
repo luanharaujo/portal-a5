@@ -51,6 +51,13 @@ export interface Env extends TurnstileEnv {
 }
 
 const CODE_MINUTES = 10
+// a code the robot confirmed can still be picked up this long after: the page may have been off
+// screen (the person in WhatsApp, or on another tab) when the message arrived
+const LOGIN_PICKUP_MS = 10 * 60e3
+// an admin number signs in by WhatsApp at most once per window of this many minutes (robotLogin)
+const ADMIN_LOGIN_WINDOW_MIN = 10
+// the robot's watchdog: a confirmed code nobody picked up after this long is a page that stopped waiting
+const UNPICKED_AFTER_MS = 3 * 60e3
 const SESSION_DAYS = 180
 const SCREEN_DAYS = 365
 const PAIR_MINUTES = 5
@@ -704,8 +711,11 @@ async function loginStatus(req: Request, env: Env) {
   if (!c) { log('fail', 'medium', 'code_not_found'); throw new HttpError(404, 'code_not_found') }
   const state = String(c.state)
   if (state === 'used' || state === 'refused') return done(state)
-  if (String(c.expires_at) < now()) return done('expired')
-  if (state === 'waiting') return json({ status: state, expires_at: c.expires_at })
+  const pickup = state === 'confirmed' && c.confirmed_at ? new Date(Date.parse(String(c.confirmed_at)) + LOGIN_PICKUP_MS).toISOString() : ''
+  if (String(c.expires_at) < now() && pickup < now()) return done('expired')
+  // hold_until: the robot saw this code from its own number, but that admin signed in by WhatsApp
+  // less than ADMIN_LOGIN_WINDOW_MIN ago; the page says when to send it again
+  if (state === 'waiting') return json({ status: state, expires_at: c.expires_at, ...(c.hold_until ? { hold_until: c.hold_until } : {}) })
   if (state === 'pending') {
     // why the owner must decide, said only from what this visitor already knows (the number typed
     // and the number they sent from): never whether some other number is registered
@@ -723,9 +733,22 @@ async function loginStatus(req: Request, env: Env) {
 }
 
 // ------------------------------------------------------------------ login (robot side)
+// GET /robo/login/unpicked, same key: how many codes the robot confirmed in the last day that no
+// page picked up within UNPICKED_AFTER_MS (a page that stopped waiting), and the newest one's time.
+// Counts and times only, for the reader's watchdog.
+async function robotUnpicked(req: Request, env: Env) {
+  const key = env.ROBOT_LOGIN_KEY ?? ''
+  if (!key.startsWith(ROBOT_KEY_PREFIX) || key.length < 40) throw new HttpError(503, 'robot_key_not_configured')
+  if (!(await sameSecret(req.headers.get('X-A5-Robot-Key') ?? '', key))) throw new HttpError(401, 'bad_key')
+  const r = await env.DB.prepare(
+    `SELECT COUNT(*) AS n, MAX(confirmed_at) AS newest FROM login_codes WHERE expires_at > ? AND state = 'confirmed' AND confirmed_at < ?`,
+  ).bind(inMs(-864e5), inMs(-UNPICKED_AFTER_MS)).first<{ n: number; newest: string | null }>()
+  return json({ unpicked: r?.n ?? 0, newest: r?.newest ?? null })
+}
+
 // POST /robo/login. The WhatsApp reader saw the exact phrase in a private chat and reports the
 // number WhatsApp proved sent it. Identity is always the sender, never the number typed.
-// The key opens this route only, and a session born here is weak.
+// The key opens this route and /robo/login/unpicked only, and a session born here is weak.
 async function robotLogin(req: Request, env: Env) {
   const key = env.ROBOT_LOGIN_KEY ?? ''
   if (!key.startsWith(ROBOT_KEY_PREFIX) || key.length < 40) throw new HttpError(503, 'robot_key_not_configured')
@@ -767,10 +790,17 @@ async function robotLogin(req: Request, env: Env) {
   }
 
   if (person && sender === c.typed_phone) {
-    // admin numbers: at most one accepted login every 10 minutes
+    // admin numbers: at most one accepted login per 10-minute window
     const admin = (await groupsOf(env, person.id)).some((g) => g.is_admin)
-    if (admin && !(await underLimit(env, `robot-admin:${sender}`, 1, now().slice(0, 15))))
-      return json({ ok: false, reason: 'admin_limit' })
+    if (admin && !(await underLimit(env, `robot-admin:${sender}`, 1, now().slice(0, 15)))) {
+      // the page whose code this number sent learns when the window ends; the code lives until a
+      // little after it, so the same message can be sent again
+      const retryAt = new Date(Date.parse(now().slice(0, 15) + '0:00.000Z') + ADMIN_LOGIN_WINDOW_MIN * 60e3).toISOString()
+      await env.DB.prepare(`UPDATE login_codes SET hold_until = ?, expires_at = MAX(expires_at, ?) WHERE id = ? AND state = 'waiting'`)
+        .bind(retryAt, new Date(Date.parse(retryAt) + 5 * 60e3).toISOString(), c.id).run()
+      await audit(env, req, { person: person.id, strength: 'robot', action: 'robot_admin_limit', detail: reqInfo })
+      return json({ ok: false, reason: 'admin_limit', retry_at: retryAt })
+    }
     await env.DB.prepare(`UPDATE login_codes SET state = 'confirmed', confirmed_at = ?, confirmed_person_id = ? WHERE id = ? AND state = 'waiting'`)
       .bind(now(), person.id, c.id).run()
     await audit(env, req, { person: person.id, strength: 'robot', action: 'robot_confirmed', target: String(c.label ?? ''), detail: reqInfo })
@@ -2504,6 +2534,7 @@ async function handle(req: Request, env: Env): Promise<Response> {
   if (path === '/_hooks/github') return githubHook(req, env)
   if (path.startsWith('/_hooks')) throw new HttpError(404, 'not_found')
   if (path === '/robo/login' && m === 'POST') return robotLogin(req, env)
+  if (path === '/robo/login/unpicked' && m === 'GET') return robotUnpicked(req, env)
   if (path.startsWith('/robo/')) throw new HttpError(404, 'not_found')
   let mb: RegExpMatchArray | null
   if ((mb = path.match(/^\/_bridge\/([a-z][a-z0-9-]{0,30})$/))) return bridge(req, env, mb[1])

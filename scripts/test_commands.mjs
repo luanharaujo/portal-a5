@@ -306,5 +306,38 @@ check('page text: a common text action is refused while seeing as', refusal('f',
   check('persons: listed person seeing as = refused', refusal('t', 'fam', pc.fam, br({ person: 1, adminFresh: true, rehearsal: true })) === 'admin_only')
 }
 
+// ownProof + b64url: the second narrow door
+{
+  const B = (n) => ({ b64url: n })
+  const pc = parseCatalog({
+    approval_accept: { level: 'admin', shortcut: false, persons: [1], ownProof: true, perHour: 20,
+      params: { token: B(22), cred: B(344), cdj: B(1400), ad: B(700), sig: B(110) } },
+    approval_deny: { level: 'admin', shortcut: false, persons: [1], ownProof: true, params: { token: B(22) } },
+    bad_b64_no_proof: { level: 'admin', shortcut: false, persons: [1], params: { x: B(10) } },
+    bad_proof_no_persons: { level: 'admin', shortcut: false, ownProof: true },
+    bad_proof_key: { level: 'admin', persons: [1], ownProof: true },
+    bad_proof_common: { level: 'common', shortcut: false, persons: [1], ownProof: true },
+    bad_proof_screen: { level: 'admin', shortcut: false, screens: true, persons: [1], ownProof: true },
+    bad_proof_returns: { level: 'admin', shortcut: false, persons: [1], ownProof: true, returns: ['x'] },
+    bad_proof_false: { level: 'admin', shortcut: false, persons: [1], ownProof: false },
+    bad_b64_size: { level: 'admin', shortcut: false, persons: [1], ownProof: true, params: { x: B(5000) } },
+  })
+  check('ownProof: only the two well-formed actions stay', JSON.stringify(Object.keys(pc).sort()) === '["approval_accept","approval_deny"]', Object.keys(pc))
+  const br = (o) => ({ credential: 'browser', admin: true, strong: false, adminFresh: false, scope: null, passkeyAt: null, ...o })
+  check('ownProof: owner runs it with the Face ID window closed', refusal('t', 'approval_accept', pc.approval_accept, br({ person: 1 })) === null)
+  check('ownProof: another admin never', refusal('t', 'approval_accept', pc.approval_accept, br({ person: 2, adminFresh: true })) === 'admin_only')
+  check('ownProof: seeing as never', refusal('t', 'approval_accept', pc.approval_accept, br({ person: 1, rehearsal: true })) === 'admin_only')
+  check('ownProof: a key never', refusal('t', 'approval_accept', pc.approval_accept, { credential: 'shortcut', admin: true, strong: false, adminFresh: false, scope: ['t/approval_accept'], person: 1 }) === 'not_for_shortcuts')
+  check('ownProof: a screen never', refusal('t', 'approval_accept', pc.approval_accept, { credential: 'screen', admin: false, strong: false, adminFresh: false, scope: null }) === 'not_for_screens')
+  const ok = { token: 'a'.repeat(22), cred: 'Q2Fy', cdj: 'eyJ0eXBlIjoi', ad: 'AAAA', sig: 'MEUCIQ' }
+  check('b64url: good values pass untouched', JSON.stringify(checkParams(pc.approval_accept, ok).params) === JSON.stringify(ok))
+  for (const [n, v] of [['padding', 'AAA='], ['plus', 'a+b'], ['slash', 'a/b'], ['space', 'a b'], ['newline', 'a\nb'], ['empty', ''], ['number', 5], ['unicode', 'é']]) {
+    check(`b64url: refuses ${n}`, checkParams(pc.approval_accept, { ...ok, sig: v }).error === 'bad_param')
+  }
+  check('b64url: refuses over the size', checkParams(pc.approval_accept, { ...ok, token: 'a'.repeat(23) }).error === 'bad_param')
+  check('b64url: audit keeps the length only', JSON.stringify(redactParams(pc.approval_accept, ok)) === JSON.stringify({ token: '[b64:22]', cred: '[b64:4]', cdj: '[b64:12]', ad: '[b64:4]', sig: '[b64:6]' }), redactParams(pc.approval_accept, ok))
+  check('b64url: unknown param refused', checkParams(pc.approval_deny, { token: 'a'.repeat(22), id: 'x' }).error === 'unknown_param')
+}
+
 console.log(failures ? `\n${failures} FAILED` : '\nall ok')
 process.exit(failures ? 1 : 0)
