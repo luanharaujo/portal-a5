@@ -1,0 +1,72 @@
+# End-to-end tests against a local `wrangler dev` with a throwaway D1: sign-in, database writes,
+# the pages in headless Chrome, the index check and the session-table migration. Fake secrets, no
+# deploy, no network besides npm. No path filter on pull_request, so `check` reports on every pull
+# request; the skip for changes that only touch documentation is inside the job.
+#
+# GitHub-hosted runner on purpose: this repository is public, and a pull request from a fork must
+# never run on a machine of ours.
+name: e2e
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "37 2 * * 1"
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CI: "true"
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Did anything besides documentation change?
+        id: changes
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          run=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            files="$(git diff --name-only "origin/$BASE...HEAD")"
+            if ! grep -qvE '^(docs/|README\.md$|LICENSE$)' <<<"$files"; then
+              run=false
+              echo "Only documentation changed: tests skipped." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: steps.changes.outputs.run == 'true'
+        with:
+          node-version: 22
+      - if: steps.changes.outputs.run == 'true'
+        run: npm ci --ignore-scripts --no-fund --no-audit
+      - name: Types
+        if: steps.changes.outputs.run == 'true'
+        run: npm run types
+      # The battery skips its browser checks when there is no Chrome: fail here instead.
+      - name: End-to-end battery (with Chrome)
+        if: steps.changes.outputs.run == 'true'
+        run: |
+          CHROME="$(command -v google-chrome)"
+          export CHROME
+          npm test
+      - name: Sign-in and writes, black box
+        if: steps.changes.outputs.run == 'true'
+        run: bash scripts/test_blind.sh
+      - name: Session table migration
+        if: steps.changes.outputs.run == 'true'
+        run: bash scripts/test_migration.sh
