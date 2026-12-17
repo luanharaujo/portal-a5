@@ -1,0 +1,34 @@
+# Security (web-quality-kit): gitleaks for secrets and semgrep (CE) for code
+# patterns. In a pull request only new findings fail; on push gitleaks checks
+# the pushed commits; weekly and by hand it scans everything and only reports.
+#
+# GitHub-hosted runner on purpose: this repository is public, and a pull request
+# from a fork must never run on a machine of ours.
+name: security
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "41 6 * * 1" # Monday 06:41 UTC
+  workflow_dispatch:
+
+# A newer push replaces the run of a pull request. Every other run has its own
+# group, so no scan of main is cancelled, not even while queued.
+concurrency:
+  group: security-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: luanharaujo/web-quality-kit/actions/security@85a8103d2ca325d88eeff29f36db9d4399b0791f # v1.39.0
