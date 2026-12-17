@@ -138,6 +138,9 @@ chmod 600 "$BACKUP"
 echo "D1 backup: $BACKUP"
 ls -1t "$BACKUPS"/portal_a5_*.sql | tail -n +6 | while IFS= read -r old; do /usr/bin/trash "$old"; done
 
+# Time Travel marker before the remote migration; holds destructive migrations until the owner OKs them
+command -v d1_marco >/dev/null || { echo "d1_marco missing" >&2; exit 1; }
+d1_marco antes portal_a5 --dir migrations -c "$CFG" --motivo "deploy $COMMIT" || exit 1
 npx wrangler d1 migrations apply portal_a5 --remote -c "$CFG"
 npx wrangler deploy -c "$CFG" | tee .deploy/last_deploy.txt
 # the Worker changed: record what is live now, before anything else can fail
