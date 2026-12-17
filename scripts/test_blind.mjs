@@ -1,7 +1,8 @@
 // Black-box checks of sign-in and database writes. Only HTTP: the test itself plays the
 // WhatsApp reader by calling POST /robo/login. Run through scripts/test_blind.sh.
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import http from 'node:http';
 
 const { BASE, OWNER_PHONE: OWNER, ROBOT_LOGIN_KEY: ROBOT_KEY } = process.env;
 // Made-up numbers. Each one stays well under the per-sender hourly limit.
@@ -12,7 +13,29 @@ const NEWCOMER = '5561900000005';
 
 const PORTAL = { Origin: BASE, 'X-Portal': '1' };
 
+// Stand-in for Cloudflare's siteverify: a token "ok.<hostname>.<action>.<nonce>" passes once.
+const spent = new Set();
+const verifier = http.createServer((req, res) => {
+  let raw = '';
+  req.on('data', (d) => { raw += d; });
+  req.on('end', () => {
+    const f = new URLSearchParams(raw);
+    const token = f.get('response') ?? '';
+    const [kind, ...rest] = token.split('.');
+    const [action, nonce] = rest.splice(-2);
+    const good = f.get('secret') === 'test_secret' && kind === 'ok' && !!nonce && !spent.has(token);
+    spent.add(token);
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify(good ? { success: true, hostname: rest.join('.'), action } : { success: false }));
+  });
+});
+await new Promise((r) => verifier.listen(Number(process.env.VERIFY_PORT), '127.0.0.1', r));
+verifier.unref();
+const CHALLENGED = { '/api/login/start': 'login', '/api/pair/start': 'pair' };
+const turnstile = (action) => `ok.${new URL(BASE).hostname}.${action}.${randomUUID()}`;
+
 async function call(method, path, { body, cookie, headers = method === 'GET' ? {} : PORTAL } = {}) {
+  if (CHALLENGED[path] && body && !('turnstile' in body)) body = { ...body, turnstile: turnstile(CHALLENGED[path]) };
   const res = await fetch(BASE + path, {
     method,
     redirect: 'manual',

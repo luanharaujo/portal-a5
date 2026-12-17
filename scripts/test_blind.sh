@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 
 PORT="${PORT:-8945}"
 BASE="http://127.0.0.1:$PORT"
+VERIFY_PORT="${VERIFY_PORT:-$((PORT + 10))}"
 WRANGLER=node_modules/.bin/wrangler
 export CI=true WRANGLER_SEND_METRICS=false
 
@@ -31,6 +32,8 @@ trap 'exit 130' INT TERM
 OWNER_PHONE=5561900000001
 ROBOT_LOGIN_KEY="pa5_robo_$(node -e 'process.stdout.write(require("crypto").randomBytes(32).toString("hex"))')"
 printf 'ROBOT_LOGIN_KEY=%s\nOWNER_PHONE=%s\n' "$ROBOT_LOGIN_KEY" "$OWNER_PHONE" > "$TMP/env"
+# The robot check asks a stand-in siteverify run by test_blind.mjs on this machine.
+printf 'TURNSTILE_SECRET=test_secret\nTURNSTILE_SITEKEY=test_sitekey\nTURNSTILE_VERIFY_URL=http://127.0.0.1:%s/siteverify\n' "$VERIFY_PORT" >> "$TMP/env"
 
 if ! "$WRANGLER" d1 migrations apply portal_a5 -c wrangler.toml --local --persist-to "$TMP/state" > "$TMP/migrate.log" 2>&1; then
   cat "$TMP/migrate.log" >&2
@@ -60,7 +63,7 @@ if [ -z "$ready" ]; then
 fi
 
 status=0
-BASE="$BASE" OWNER_PHONE="$OWNER_PHONE" ROBOT_LOGIN_KEY="$ROBOT_LOGIN_KEY" node scripts/test_blind.mjs || status=$?
+VERIFY_PORT="$VERIFY_PORT" BASE="$BASE" OWNER_PHONE="$OWNER_PHONE" ROBOT_LOGIN_KEY="$ROBOT_LOGIN_KEY" node scripts/test_blind.mjs || status=$?
 if [ "$status" -ne 0 ]; then
   echo "--- wrangler dev log (tail) ---" >&2
   tail -n 60 "$TMP/dev.log" >&2
