@@ -1227,7 +1227,7 @@ function masked<T extends Row>(rows: T[], who: Who, cols: string[]): T[] {
 async function listPeople(env: Env) {
   const people = await env.DB.prepare('SELECT id, name, phone, status, kind, created_at FROM people ORDER BY name').all<Row>()
   const links = await env.DB.prepare('SELECT person_id, group_id FROM person_groups').all<Row>()
-  const devices = await env.DB.prepare('SELECT person_id, COUNT(*) AS n FROM sessions WHERE expires_at > ? GROUP BY person_id').bind(now()).all<Row>()
+  const devices = await env.DB.prepare('SELECT person_id, COUNT(*) AS n FROM sessions INDEXED BY sessions_expires_person WHERE expires_at > ? GROUP BY person_id').bind(now()).all<Row>()
   return people.results.map((p) => ({
     ...p,
     phone: p.kind === 'screen' ? null : p.phone,
