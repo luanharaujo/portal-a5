@@ -1,0 +1,2 @@
+# Owner review on everything that runs in CI: main is the only door to the merge queue key.
+/.github/  @luanharaujo
