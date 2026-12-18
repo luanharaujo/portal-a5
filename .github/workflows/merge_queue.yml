@@ -3,7 +3,8 @@
 # - no pull_request_target trigger, so nothing here runs with secrets on a fork event;
 # - the token cannot write workflows, and there is no re-arm step: a PR that changes .github/workflows is merged
 #   by the owner by hand;
-# - only pull requests from this repository are considered, approved by a person on the exact head commit;
+# - only pull requests from this repository are considered, approved by a person (GitHub drops the approval when
+#   a push changes the diff, and the ruleset requires it);
 # - nothing from the event is interpolated into a script, and the text posted on a PR is fixed;
 # - GitHub-hosted runner only.
 # The owner only approves; auto-merge (rebase) merges when the PR is approved, green and up to date. This job keeps
@@ -15,7 +16,7 @@ on:
   push:
     branches: [main]
   workflow_run:                 # CI finished somewhere, or the owner approved a PR (main's copy of this file runs)
-    workflows: ["e2e", "Merge queue trigger"]
+    workflows: ["e2e", "security", "Merge queue trigger"]
     types: [completed]
   workflow_dispatch:
 
@@ -57,12 +58,16 @@ jobs:
               [.data.repository.pullRequests.nodes[]
                | select(.isDraft|not) | select(.isCrossRepository==false)
                | select(.autoMergeRequest) | select(.reviewDecision=="APPROVED")
-               | . as $p | select(any(.latestOpinionatedReviews.nodes[]; .state=="APPROVED" and .author.__typename=="User" and .commit.oid==$p.headRefOid))
+               | select(any(.latestOpinionatedReviews.nodes[]; .state=="APPROVED" and .author.__typename=="User"))
                | select([.labels.nodes[].name]|index("merge-queue: conflict")|not)
                | {id, number, head: .headRefOid, state: .mergeStateStatus,
                   ci: (.commits.nodes[0].commit.statusCheckRollup.state // "NONE"),
                   age: (now - (.commits.nodes[0].commit.committedDate | fromdateiso8601))}]'
           }
+          # A PR parked with the conflict label comes back when it no longer conflicts (the owner pushed a fix).
+          for n in $(gh pr list -R "$REPO" --label "merge-queue: conflict" --json number,mergeStateStatus --jq '.[] | select(.mergeStateStatus!="DIRTY" and .mergeStateStatus!="UNKNOWN") | .number'); do
+            gh pr edit "$n" -R "$REPO" --remove-label "merge-queue: conflict" >/dev/null || echo "::warning::could not unlabel #$n"
+          done
           # GitHub computes mergeStateStatus lazily: ask again while it says UNKNOWN.
           for i in 1 2 3 4 5 6; do
             prs=$(list)
@@ -96,7 +101,7 @@ jobs:
             # Only a real conflict parks the PR. Anything else (branch moved meanwhile, network)
             # fails this run; the next event tries again.
             if ! echo "$out" | grep -qi conflict; then
-              echo "::warning::could not rebase #$n (not a conflict); the next run retries"; exit 1
+              echo "::warning::could not rebase #$n (not a conflict, e.g. it changes a workflow file: merge it by hand); trying the next one"; continue
             fi
             gh label create "merge-queue: conflict" -R "$REPO" --color B60205 --force >/dev/null
             gh pr edit "$n" -R "$REPO" --add-label "merge-queue: conflict"
