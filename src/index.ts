@@ -7,6 +7,7 @@
 //                   Every admin write needs a passkey check from the last 5 minutes.
 
 export { GithubHook } from './github_hook'
+import { withQueryCount } from './d1_queries'
 import { WebAuthnError, b64url, verifyAssertion, verifyRegistration } from './webauthn'
 import { type ChallengeFailure, type RateLimiter, type TurnstileEnv, attemptLog, slowDown, verifyTurnstile } from './login_guard'
 import {
@@ -2735,7 +2736,7 @@ export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     tabsConfig(tabsText(env)) // policyOf() reads what this loads
     try {
-      return await handle(req, env)
+      return await withQueryCount(req, env, (counted) => handle(req, counted))
     } catch (e) {
       if (e instanceof HttpError) return json({ error: e.message, ...e.extra }, e.status)
       console.error('unhandled', e instanceof Error ? e.message : String(e))

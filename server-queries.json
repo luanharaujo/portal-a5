@@ -1,0 +1,65 @@
+{
+  "mode": "absolute",
+  "counter": "src/d1_queries.ts",
+  "server": {
+    "start": "npx wrangler dev --local --ip 127.0.0.1 --port {port} --inspector-port 0 --persist-to {tmp}/state --var DB_QUERY_HEADERS:1",
+    "url": "http://127.0.0.1:{port}",
+    "ready": "/",
+    "timeout": 120
+  },
+  "seed": "bash scripts/seed_queries.sh {n} {tmp}",
+  "headers_command": "bash scripts/seed_headers.sh",
+  "source": [
+    "src"
+  ],
+  "routes": [
+    {
+      "route": "GET /api/admin/people"
+    },
+    {
+      "route": "GET /api/admin/requests"
+    },
+    {
+      "route": "GET /api/admin/devices"
+    },
+    {
+      "route": "GET /api/admin/audit"
+    },
+    {
+      "route": "GET /api/admin/machines"
+    },
+    {
+      "route": "GET /api/admin/agents"
+    },
+    {
+      "route": "GET /api/admin/groups"
+    },
+    {
+      "route": "GET /api/admin/agent-requests"
+    }
+  ],
+  "exempt": {
+    "GET /api/admin/pair": "one lookup of a pairing by code, not a list"
+  },
+  "migrations": "migrations",
+  "exempt_tables": {},
+  "baseline": {
+    "routes": [],
+    "scans": [],
+    "unpaged": [],
+    "fetch": []
+  },
+  "routes_command": "grep -ohE \"path === '/api/admin/[a-z-]+'\" src/index.ts | sed -E \"s/path === '(.*)'/GET \\\\1/\" | grep -v commands | sort -u",
+  "pagination": {
+    "exempt": {
+      "GET /api/admin/people": "household-sized list read whole by the admin screen; one row per person of the house",
+      "GET /api/admin/requests": "household-sized list read whole by the admin screen; pending link requests, a handful",
+      "GET /api/admin/devices": "capped by LIMIT 200 in the query",
+      "GET /api/admin/audit": "pages by the before= cursor, fixed LIMIT 100",
+      "GET /api/admin/machines": "capped by LIMIT 100 in the query",
+      "GET /api/admin/agents": "household-sized list read whole by the admin screen; one row per agent key",
+      "GET /api/admin/groups": "household-sized list read whole by the admin screen; a few groups",
+      "GET /api/admin/agent-requests": "household-sized list read whole by the admin screen; pending agent requests, a handful (AGENT_PENDING_MAX)"
+    }
+  }
+}
