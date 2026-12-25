@@ -37,6 +37,10 @@ if [ -s "$LIVE_FILE" ]; then
   fi
 fi
 
+# Deploy with exactly what the lockfile says, never with whatever node_modules holds; no
+# dependency install script runs.
+npm ci --ignore-scripts --no-audit --no-fund >/dev/null || { echo "npm ci failed; nothing deployed" >&2; exit 1; }
+
 # The tab config lives outside git, so the commit check does not cover it: compare it with the
 # config now live and refuse when a tab or a command would disappear or get looser (a lower
 # level, screens or shortcuts turned on, a higher hourly limit, a shorter gap, a new credential
