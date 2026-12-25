@@ -115,6 +115,9 @@ const MAX_SHORTCUT_KEYS = 30
 
 const HTML_CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; " +
   "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+// the sign-in page alone loads the Turnstile widget (script and frame)
+const TURNSTILE = 'https://challenges.cloudflare.com'
+const ENTRY_CSP = HTML_CSP.replace("script-src 'self';", `script-src 'self' ${TURNSTILE}; frame-src ${TURNSTILE};`)
 const PAGE_HEADERS: Record<string, string> = {
   'Content-Security-Policy': HTML_CSP,
   'X-Content-Type-Options': 'nosniff',
@@ -1650,6 +1653,18 @@ async function setViewAs(env: Env, req: Request, who: Who, url: URL) {
   return tabsMenu(env, after, url)
 }
 
+// The sign-in page: the static index.html, with one policy set here (public/_headers cannot replace
+// its own policy reliably: newer wrangler reorders the rules). The request goes to the assets as it
+// came, so HEAD and If-None-Match keep working. No session, cookie or database.
+async function signInPage(req: Request, env: Env): Promise<Response> {
+  if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'not_found')
+  const page = await env.ASSETS.fetch(req)
+  const out = new Response(page.body, { status: page.status, headers: page.headers })
+  for (const [k, v] of Object.entries(PAGE_HEADERS)) out.headers.set(k, v)
+  out.headers.set('Content-Security-Policy', ENTRY_CSP)
+  return out
+}
+
 // The account tab is a portal page: the same index.html, with the portal's own headers.
 async function accountPage(req: Request, env: Env, url: URL): Promise<Response> {
   if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'not_found')
@@ -2536,6 +2551,7 @@ async function handle(req: Request, env: Env): Promise<Response> {
 
   // a read key is answered on its own path and nowhere else (cookies ignored)
   if (carriesReadKey(req)) return readKeyRequest(req, env, url)
+  if (path === '/') return signInPage(req, env)
   if (path === '/_hooks/github') return githubHook(req, env)
   if (path.startsWith('/_hooks')) throw new HttpError(404, 'not_found')
   if (path === '/robo/login' && m === 'POST') return robotLogin(req, env)
