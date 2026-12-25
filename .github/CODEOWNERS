@@ -1,2 +1,2 @@
-# Owner review on everything that runs in CI: main is the only door to the merge queue key.
-/.github/  @luanharaujo
+# Owner review on every file: this repository holds the sign-in gate and the deploy scripts.
+* @luanharaujo
