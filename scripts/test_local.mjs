@@ -1681,10 +1681,11 @@ check('pair start past 10/h per IP: slower, never refused', pl.status === 201 &&
   check('account page may not', !(await csp(owner, '/conta/')).includes('challenges.cloudflare.com'))
 
   // one address flooding: refused by the binding, with Retry-After, before any database work
+  // (fixed one-minute windows: the loop may cross one edge, so send up to twice the limit)
   for (const [path, limit] of [['/api/login/start', 60], ['/api/login/status', 300], ['/api/pair/claim', 30]]) {
     let r, n = 0
     const from = ip(1000 + limit)
-    do { r = await bot.req('POST', path, { turnstile: '', secret: 'x', ticket: 'x' }, from); n++ } while (r.status !== 429 && n <= limit + 5)
+    do { r = await bot.req('POST', path, { turnstile: '', secret: 'x', ticket: 'x' }, from); n++ } while (r.status !== 429 && n <= 2 * limit)
     check(`${path}: flood from one address = 429 + Retry-After`, r.status === 429 && r.data.error === 'too_fast' && r.headers.get('retry-after') === '60', [n, r.status, r.data])
   }
 
