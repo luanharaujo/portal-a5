@@ -203,15 +203,15 @@ sys.exit(0 if len(v) == 1 and v[0]["version_id"] == sys.argv[1] and v[0]["percen
 # for byte the new one.
 live() {
   local html path v got
-  html="$(curl -fsS -H 'Cache-Control: no-cache' "$URL/?fresh=$RANDOM")" || return 1
+  html="$(curl -fsS --max-time 20 -H 'Cache-Control: no-cache' "$URL/?fresh=$RANDOM")" || return 1
   while read -r path v; do
     grep -qF "$path?v=$v" <<<"$html" || return 1
-    got="$(curl -fsS -H 'Cache-Control: no-cache' "$URL$path?v=$v" | shasum -a 256 | cut -c1-12)" || return 1
+    got="$(curl -fsS --max-time 20 -H 'Cache-Control: no-cache' "$URL$path?v=$v" | shasum -a 256 | cut -c1-12)" || return 1
     [ "$got" = "$v" ] || return 1
   done < .deploy/assets.txt
   # the Face ID page served in place at a tab's address (signed-in only): its files, byte for byte
   while read -r path v; do
-    got="$(curl -fsS -H 'Cache-Control: no-cache' "$URL$path?v=$v" | shasum -a 256 | cut -c1-12)" || return 1
+    got="$(curl -fsS --max-time 20 -H 'Cache-Control: no-cache' "$URL$path?v=$v" | shasum -a 256 | cut -c1-12)" || return 1
     [ "$got" = "$v" ] || return 1
   done < .deploy/assets_entry.txt
 }
@@ -223,7 +223,7 @@ prove() {
 not_proven() {
   printf 'FAILED %s %s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$COMMIT" "$VERSION" "$1" >> .deploy/deployed.log
   echo "DEPLOYED BUT NOT CONFIRMED ($1): $2 ($VERSION at $COMMIT)." >&2
-  echo "The version is already published and no secret was updated; roll back by hand if needed." >&2
+  echo "The version is already published and live_commit records it; roll back by hand if needed." >&2
   exit 1
 }
 prove_live() {
@@ -242,6 +242,8 @@ if security find-generic-password -s github-webhook-actions -w >/dev/null 2>&1; 
 else
   echo "note: no Keychain item github-webhook-actions; /_hooks/github stays off" >&2
 fi
+# the secrets created newer versions: the public page must still serve the new files
+prove live || not_proven P2 "the public page stopped serving the new files after the secrets"
 printf '%s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$COMMIT" "$VERSION" >> .deploy/deployed.log
 
 echo "live: portal-a5 at $COMMIT, version $VERSION; page and $(wc -l < .deploy/assets.txt | tr -d ' ') scripts/stylesheets checked without cache"
