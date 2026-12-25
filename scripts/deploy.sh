@@ -189,20 +189,18 @@ URL="$(grep -oE 'https://[a-z0-9.-]+\.workers\.dev' .deploy/last_deploy.txt | he
 VERSION="$(sed -n 's/.*Current Version ID: *//p' .deploy/last_deploy.txt | head -1)"
 [ -n "$URL" ] && [ -n "$VERSION" ] || { echo "deploy output without URL or version" >&2; exit 1; }
 
-# 5. secrets through stdin
-kc portal-a5-robot-key | grep -q '^pa5_robo_' || { echo "robot key must start with pa5_robo_" >&2; exit 1; }
-kc portal-a5-robot-key | npx wrangler secret put ROBOT_LOGIN_KEY -c "$CFG" >/dev/null
-kc portal-a5-owner-phone | npx wrangler secret put OWNER_PHONE -c "$CFG" >/dev/null
-# GitHub App webhook secret (POST /_hooks/github); the route answers 503 until it is set
-if security find-generic-password -s github-webhook-actions -w >/dev/null 2>&1; then
-  kc github-webhook-actions | npx wrangler secret put GITHUB_WEBHOOK_SECRET -c "$CFG" >/dev/null
-else
-  echo "note: no Keychain item github-webhook-actions; /_hooks/github stays off" >&2
-fi
-printf '%s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$COMMIT" "$VERSION" >> .deploy/deployed.log
-
-# 6. live only when the public page, fetched without cache, names the new files and each one
-# served is byte for byte the new one (the edge may take a few seconds)
+# 4b. proof that this deploy is the one being served. It runs before step 5 because every
+# `secret put` creates and deploys another version.
+# P1: the active deployment is the version this `wrangler deploy` printed, at 100%.
+active() {
+  npx wrangler deployments status --json -c "$CFG" | python3 -I -c '
+import json, sys
+v = json.load(sys.stdin)["versions"]
+sys.exit(0 if len(v) == 1 and v[0]["version_id"] == sys.argv[1] and v[0]["percentage"] == 100 else 1)
+' "$VERSION"
+}
+# P2: the public page, fetched without cache, names the new files and each one served is byte
+# for byte the new one.
 live() {
   local html path v got
   html="$(curl -fsS -H 'Cache-Control: no-cache' "$URL/?fresh=$RANDOM")" || return 1
@@ -217,7 +215,34 @@ live() {
     [ "$got" = "$v" ] || return 1
   done < .deploy/assets_entry.txt
 }
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do live && break; sleep 5; done
-live || { echo "DEPLOYED BUT NOT CONFIRMED: the public page still serves other files ($VERSION at $COMMIT)" >&2; exit 1; }
+# retried for about a minute (the edge may take a few seconds)
+prove() {
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do "$1" && return 0; sleep 5; done
+  "$1"
+}
+not_proven() {
+  printf 'FAILED %s %s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$COMMIT" "$VERSION" "$1" >> .deploy/deployed.log
+  echo "DEPLOYED BUT NOT CONFIRMED ($1): $2 ($VERSION at $COMMIT)." >&2
+  echo "The version is already published and no secret was updated; roll back by hand if needed." >&2
+  exit 1
+}
+prove_live() {
+  prove active || not_proven P1 "the active deployment is not the version just published"
+  prove live || not_proven P2 "the public page does not serve the new files"
+}
+prove_live
+
+# 5. secrets through stdin
+kc portal-a5-robot-key | grep -q '^pa5_robo_' || { echo "robot key must start with pa5_robo_" >&2; exit 1; }
+kc portal-a5-robot-key | npx wrangler secret put ROBOT_LOGIN_KEY -c "$CFG" >/dev/null
+kc portal-a5-owner-phone | npx wrangler secret put OWNER_PHONE -c "$CFG" >/dev/null
+# GitHub App webhook secret (POST /_hooks/github); the route answers 503 until it is set
+if security find-generic-password -s github-webhook-actions -w >/dev/null 2>&1; then
+  kc github-webhook-actions | npx wrangler secret put GITHUB_WEBHOOK_SECRET -c "$CFG" >/dev/null
+else
+  echo "note: no Keychain item github-webhook-actions; /_hooks/github stays off" >&2
+fi
+printf '%s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$COMMIT" "$VERSION" >> .deploy/deployed.log
+
 echo "live: portal-a5 at $COMMIT, version $VERSION; page and $(wc -l < .deploy/assets.txt | tr -d ' ') scripts/stylesheets checked without cache"
 echo "if a phone still shows the old page: close the Home Screen app (swipe it away) and open it again"
