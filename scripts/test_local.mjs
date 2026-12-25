@@ -1679,7 +1679,7 @@ check('pair start past 10/h per IP: slower, never refused', pl.status === 201 &&
   check('sign-in page may load the widget, one policy only', front.includes("script-src 'self' https://challenges.cloudflare.com") &&
     front.includes('frame-src https://challenges.cloudflare.com') && front.split('default-src').length === 2, front)
   // whole sources, not substrings (code scanning flags a host matched anywhere in a string)
-  const allowsWidget = (v) => v.split(/[\s;]+/).includes('https://challenges.cloudflare.com')
+  const allowsWidget = (v) => v.split(/[\s;]+/).some((source) => source === 'https://challenges.cloudflare.com')
   check('account page may not', !allowsWidget(await csp(owner, '/conta/')))
   const oneWidgetPolicy = (r) => {
     const v = r.headers.get('content-security-policy') || ''
