@@ -1678,7 +1678,9 @@ check('pair start past 10/h per IP: slower, never refused', pl.status === 201 &&
   const front = await csp(bot, '/')
   check('sign-in page may load the widget, one policy only', front.includes("script-src 'self' https://challenges.cloudflare.com") &&
     front.includes('frame-src https://challenges.cloudflare.com') && front.split('default-src').length === 2, front)
-  check('account page may not', !(await csp(owner, '/conta/')).includes('challenges.cloudflare.com'))
+  // whole sources, not substrings (code scanning flags a host matched anywhere in a string)
+  const allowsWidget = (v) => v.split(/[\s;]+/).includes('https://challenges.cloudflare.com')
+  check('account page may not', !allowsWidget(await csp(owner, '/conta/')))
   const oneWidgetPolicy = (r) => {
     const v = r.headers.get('content-security-policy') || ''
     return v === front && r.headers.get('x-frame-options') === 'DENY' && r.headers.get('cache-control') === 'no-cache'
@@ -1693,7 +1695,7 @@ check('pair start past 10/h per IP: slower, never refused', pl.status === 201 &&
   check('POST / = 405', (await bot.req('POST', '/', {})).status === 405)
   for (const path of ['/conta/', '/app.js', '/entry.html', '/entry', '/index.html']) {
     const v = await csp(owner, path)
-    check(`${path}: one policy, no widget`, v.split('default-src').length <= 2 && !v.includes('challenges.cloudflare.com'), v)
+    check(`${path}: one policy, no widget`, v.split('default-src').length <= 2 && !allowsWidget(v), v)
   }
 
   // one address flooding: refused by the binding, with Retry-After, before any database work
