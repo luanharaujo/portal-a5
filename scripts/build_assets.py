@@ -16,6 +16,11 @@ if out.exists():
     shutil.rmtree(out)
 shutil.copytree(src, out)
 
+# a "!" line (detach a header) depends on the order wrangler applies the rules in: refused
+headers = out / "_headers"
+if headers.is_file() and any(line.lstrip().startswith("!") for line in headers.read_text().splitlines()):
+    sys.exit('public/_headers: "!" lines are not allowed')
+
 def versioner(lines):
     def version(m):
         attr, path = m.group(1), m.group(2)

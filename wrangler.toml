@@ -11,6 +11,8 @@ directory = "./public"
 binding = "ASSETS"
 # Paths that are not files (/api/*, /robo/*, /<tab>/*) fall through to the worker.
 not_found_handling = "none"
+# only the sign-in page passes through the worker, which sets its own Content-Security-Policy
+run_worker_first = ["/"]
 
 [vars]
 # Tabs and their policy, e.g. {"notes":{"binding":"TAB_NOTES","label":"Notes","icon":"grid"}}.

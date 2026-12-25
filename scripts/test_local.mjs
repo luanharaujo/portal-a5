@@ -1679,6 +1679,22 @@ check('pair start past 10/h per IP: slower, never refused', pl.status === 201 &&
   check('sign-in page may load the widget, one policy only', front.includes("script-src 'self' https://challenges.cloudflare.com") &&
     front.includes('frame-src https://challenges.cloudflare.com') && front.split('default-src').length === 2, front)
   check('account page may not', !(await csp(owner, '/conta/')).includes('challenges.cloudflare.com'))
+  const oneWidgetPolicy = (r) => {
+    const v = r.headers.get('content-security-policy') || ''
+    return v === front && r.headers.get('x-frame-options') === 'DENY' && r.headers.get('cache-control') === 'no-cache'
+  }
+  for (const [method, path] of [['GET', '/?next=%2Fnotes%2F'], ['HEAD', '/']]) {
+    const r = await bot.req(method, path)
+    check(`${method} ${path}: the sign-in headers`, r.status === 200 && oneWidgetPolicy(r), [r.status, r.headers.get('content-security-policy')])
+  }
+  const etag = (await bot.req('GET', '/')).headers.get('etag')
+  const same = await bot.req('GET', '/', undefined, { 'If-None-Match': etag })
+  check('sign-in page revalidates: 304', Boolean(etag) && same.status === 304, [etag, same.status])
+  check('POST / = 405', (await bot.req('POST', '/', {})).status === 405)
+  for (const path of ['/conta/', '/app.js', '/entry.html', '/entry', '/index.html']) {
+    const v = await csp(owner, path)
+    check(`${path}: one policy, no widget`, v.split('default-src').length <= 2 && !v.includes('challenges.cloudflare.com'), v)
+  }
 
   // one address flooding: refused by the binding, with Retry-After, before any database work
   // (fixed one-minute windows: the loop may cross one edge, so send up to twice the limit)

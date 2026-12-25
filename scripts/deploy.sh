@@ -206,7 +206,10 @@ sys.exit(0 if len(v) == 1 and v[0]["version_id"] == sys.argv[1] and v[0]["percen
 # P2: the public page, fetched without cache, names the new files and each one served is byte
 # for byte the new one.
 live() {
-  local html path v got
+  local html path v got csp
+  # the sign-in page carries exactly one Content-Security-Policy, the one that allows the widget
+  csp="$(curl -fsS --max-time 20 -D - -o /dev/null -H 'Cache-Control: no-cache' "$URL/?fresh=$RANDOM" | grep -i '^content-security-policy:')" || return 1
+  [ "$(grep -o 'default-src' <<<"$csp" | wc -l)" -eq 1 ] && grep -qF 'https://challenges.cloudflare.com' <<<"$csp" || return 1
   html="$(curl -fsS --max-time 20 -H 'Cache-Control: no-cache' "$URL/?fresh=$RANDOM")" || return 1
   while read -r path v; do
     grep -qF "$path?v=$v" <<<"$html" || return 1
