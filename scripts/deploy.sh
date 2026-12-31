@@ -183,6 +183,9 @@ tmutil isexcluded "$BACKUPS" | grep -q '\[Excluded\]' || { echo "backup folder i
 BACKUP="$BACKUPS/portal_a5_$(date -u +%Y%m%dT%H%M%SZ)_${COMMIT:0:7}.sql.age"
 PIPE_DIR="$(mktemp -d)"; chmod 700 "$PIPE_DIR"
 mkfifo -m 600 "$PIPE_DIR/export.sql"
+# an interrupted run leaves no FIFO and no partial copy to be counted among the 5
+PARTIAL="$BACKUP"
+trap 'rm -rf "$XDG_CONFIG_HOME" "$PIPE_DIR"; [ -z "$PARTIAL" ] || rm -f "$PARTIAL"' EXIT
 backup_failed() { rm -f "$BACKUP"; rm -rf "$PIPE_DIR"; echo "$1; nothing deployed" >&2; exit 1; }
 ( umask 077
   awk -v c="$PIPE_DIR/count" '/CREATE TABLE/{n++} {print} END{print n+0 > c}' < "$PIPE_DIR/export.sql" \
@@ -198,6 +201,7 @@ created="$(cat "$PIPE_DIR/count" 2>/dev/null || echo 0)"
 [ "$created" -gt 0 ] && [ -s "$BACKUP" ] || backup_failed "D1 backup is empty"
 rm -rf "$PIPE_DIR"
 chmod 600 "$BACKUP"
+PARTIAL=
 echo "D1 backup (age): $BACKUP"
 ls -1t "$BACKUPS"/portal_a5_*.sql.age | tail -n +6 | while IFS= read -r old; do /usr/bin/trash "$old"; done
 
