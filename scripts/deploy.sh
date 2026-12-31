@@ -10,7 +10,8 @@
 #   portal-a5-turnstile-secret   TURNSTILE_SECRET (scripts/turnstile_keys.sh stores it)
 # The account id (not a secret, but kept out of git) comes from CLOUDFLARE_ACCOUNT_ID or from
 # the git-ignored file .deploy.local (a line CLOUDFLARE_ACCOUNT_ID=<id>). The same file holds
-# TURNSTILE_SITEKEY=<site key> and AUTH_CHECK_KIT=<local clone of the kit with the login check>.
+# TURNSTILE_SITEKEY=<site key>, AUTH_CHECK_KIT=<local clone of the kit with the login check> and
+# AGE_RECIPIENT_FILE=<file with the age public key(s) for the D1 backup>.
 # Secrets go to wrangler through stdin only: never arguments, never files.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -167,17 +168,38 @@ sed -i '' 's|^directory = "./public"$|directory = "./.deploy/public"|' "$CFG"
 grep -q '^directory = "./.deploy/public"$' "$CFG" || { echo "could not point assets to the build" >&2; exit 1; }
 
 # 4. backup of the remote D1 before any migration. It holds personal data (names, numbers):
-# outside the repository, folder 700, file 600, never printed. The last 5 are kept; older ones
-# go to the macOS Trash. No backup, no deploy.
+# exported straight into age (the plain SQL only passes through a FIFO, no bytes on disk),
+# outside the repository, folder 700, file 600, out of Time Machine, never printed. The last 5
+# are kept; older ones go to the macOS Trash. No recipient or no backup, no deploy.
+command -v age >/dev/null || { echo "age is not installed (brew install age)" >&2; exit 1; }
+AGE_RECIPIENT_FILE="${AGE_RECIPIENT_FILE:-$(local_value AGE_RECIPIENT_FILE)}"
+AGE_RECIPIENT_FILE="${AGE_RECIPIENT_FILE/#\~/$HOME}"
+[ -f "$AGE_RECIPIENT_FILE" ] && grep -q '^age1[0-9a-z]\{58\}$' "$AGE_RECIPIENT_FILE" \
+  || { echo "set AGE_RECIPIENT_FILE in .deploy.local to a file with an age public key (age1...)" >&2; exit 1; }
 BACKUPS="$HOME/Library/Application Support/portal-a5/backups"
 mkdir -p "$BACKUPS" && chmod 700 "$BACKUPS"
-BACKUP="$BACKUPS/portal_a5_$(date -u +%Y%m%dT%H%M%SZ)_${COMMIT:0:7}.sql"
-( umask 077; npx wrangler d1 export portal_a5 --remote --output "$BACKUP" -c "$CFG" >/dev/null 2>&1 ) \
-  || { echo "D1 backup failed; nothing deployed" >&2; exit 1; }
-[ -s "$BACKUP" ] && grep -q 'CREATE TABLE' "$BACKUP" || { echo "D1 backup is empty; nothing deployed" >&2; exit 1; }
+tmutil addexclusion "$BACKUPS"
+tmutil isexcluded "$BACKUPS" | grep -q '\[Excluded\]' || { echo "backup folder is not excluded from Time Machine" >&2; exit 1; }
+BACKUP="$BACKUPS/portal_a5_$(date -u +%Y%m%dT%H%M%SZ)_${COMMIT:0:7}.sql.age"
+PIPE_DIR="$(mktemp -d)"; chmod 700 "$PIPE_DIR"
+mkfifo -m 600 "$PIPE_DIR/export.sql"
+backup_failed() { rm -f "$BACKUP"; rm -rf "$PIPE_DIR"; echo "$1; nothing deployed" >&2; exit 1; }
+( umask 077
+  awk -v c="$PIPE_DIR/count" '/CREATE TABLE/{n++} {print} END{print n+0 > c}' < "$PIPE_DIR/export.sql" \
+    | age -R "$AGE_RECIPIENT_FILE" -o "$BACKUP" ) &
+READER=$!
+if ! npx wrangler d1 export portal_a5 --remote --output "$PIPE_DIR/export.sql" -c "$CFG" >/dev/null 2>&1; then
+  exec 3<>"$PIPE_DIR/export.sql"; exec 3>&- # unblock the reader if wrangler never opened the FIFO
+  wait "$READER" || true
+  backup_failed "D1 backup failed"
+fi
+wait "$READER" || backup_failed "D1 backup encryption failed"
+created="$(cat "$PIPE_DIR/count" 2>/dev/null || echo 0)"
+[ "$created" -gt 0 ] && [ -s "$BACKUP" ] || backup_failed "D1 backup is empty"
+rm -rf "$PIPE_DIR"
 chmod 600 "$BACKUP"
-echo "D1 backup: $BACKUP"
-ls -1t "$BACKUPS"/portal_a5_*.sql | tail -n +6 | while IFS= read -r old; do /usr/bin/trash "$old"; done
+echo "D1 backup (age): $BACKUP"
+ls -1t "$BACKUPS"/portal_a5_*.sql.age | tail -n +6 | while IFS= read -r old; do /usr/bin/trash "$old"; done
 
 # Time Travel marker before the remote migration; holds destructive migrations until the owner OKs them
 command -v d1_marco >/dev/null || { echo "d1_marco missing" >&2; exit 1; }
