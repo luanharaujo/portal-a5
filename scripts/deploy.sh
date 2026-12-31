@@ -185,10 +185,12 @@ PIPE_DIR="$(mktemp -d)"; chmod 700 "$PIPE_DIR"
 mkfifo -m 600 "$PIPE_DIR/export.sql"
 # an interrupted run leaves no FIFO and no partial copy to be counted among the 5
 PARTIAL="$BACKUP"
-trap 'rm -rf "$XDG_CONFIG_HOME" "$PIPE_DIR"; [ -z "$PARTIAL" ] || rm -f "$PARTIAL"' EXIT
+READER=
+trap '[ -z "$PARTIAL" ] || { [ -z "$READER" ] || { pkill -P "$READER"; kill "$READER"; wait "$READER"; } 2>/dev/null || true; rm -f "$PARTIAL"; }; rm -rf "$XDG_CONFIG_HOME" "$PIPE_DIR"' EXIT
 backup_failed() { rm -f "$BACKUP"; rm -rf "$PIPE_DIR"; echo "$1; nothing deployed" >&2; exit 1; }
 ( umask 077
-  awk -v c="$PIPE_DIR/count" '/CREATE TABLE/{n++} {print} END{print n+0 > c}' < "$PIPE_DIR/export.sql" \
+  perl -e 'while (<STDIN>) { $n++ if /CREATE TABLE/; print or die } close STDOUT or die; open F, ">", $ARGV[0] or die; print F $n + 0' \
+    "$PIPE_DIR/count" < "$PIPE_DIR/export.sql" \
     | age -R "$AGE_RECIPIENT_FILE" -o "$BACKUP" ) &
 READER=$!
 if ! npx wrangler d1 export portal_a5 --remote --output "$PIPE_DIR/export.sql" -c "$CFG" >/dev/null 2>&1; then
